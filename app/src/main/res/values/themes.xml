@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.LssOffline" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#20222C</item>
+        <item name="android:navigationBarColor">#20222C</item>
+    </style>
+</resources>
