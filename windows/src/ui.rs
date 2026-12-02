@@ -610,6 +610,16 @@ pub fn show_missing_webview2_dialog(hwnd: HWND) {
     }
 }
 
+pub fn open_folder(path: &str) {
+    if std::process::Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .is_err()
+    {
+        open_url_or_path(path);
+    }
+}
+
 pub fn open_url_or_path(target: &str) {
     let target_w = to_wide(target);
     unsafe {

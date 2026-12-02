@@ -8,24 +8,33 @@ mod webview;
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::core::{w, BOOL, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,9 +44,7 @@ use crate::sync::api_client::LssApiClient;
 use crate::sync::net_monitor;
 use crate::sync::snapshot::SnapshotManager;
 use crate::sync::sync_engine::{SyncEngine, SyncResult};
-use crate::ui::{
-    ConflictUi, HitTarget, ToolbarLayout, UiAction, UiViewState, INITIAL_URL,
-};
+use crate::ui::{ConflictUi, HitTarget, ToolbarLayout, UiAction, UiViewState, INITIAL_URL};
 use crate::webview::bridge_js;
 use crate::webview::local_router::{LocalApiRouter, RouterSideEffect};
 
@@ -75,7 +82,10 @@ struct SharedBackend {
     sync_engine: SyncEngine,
     router: LocalApiRouter,
     system_online: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_cv: Arc<(Mutex<bool>, Condvar)>,
     hwnd_raw: isize,
+    worker_tx: Arc<Mutex<Option<mpsc::Sender<BridgeJob>>>>,
     reply_tx: mpsc::Sender<BridgeReplyMsg>,
     sync_tx: mpsc::Sender<SyncResult>,
     jwt_tx: mpsc::Sender<String>,
@@ -83,6 +93,9 @@ struct SharedBackend {
 
 impl SharedBackend {
     fn post_ui(&self, msg: u32) {
+        if self.shutdown_flag.load(Ordering::SeqCst) {
+            return;
+        }
         let hwnd = HWND(self.hwnd_raw as *mut _);
         unsafe {
             let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
@@ -93,26 +106,37 @@ impl SharedBackend {
         let prefs = self.storage.get_prefs();
         !prefs.force_offline_mode && self.system_online.load(Ordering::SeqCst)
     }
+
+    fn signal_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        {
+            let (lock, cv) = &*self.shutdown_cv;
+            let mut stopped = lock.lock().unwrap();
+            *stopped = true;
+            cv.notify_all();
+        }
+        *self.worker_tx.lock().unwrap() = None;
+    }
 }
 
 struct UiHost {
     hwnd: HWND,
-    dpi: u32,
-    controller: Option<ICoreWebView2Controller>,
-    webview: Option<ICoreWebView2>,
+    dpi: Cell<u32>,
+    controller: RefCell<Option<ICoreWebView2Controller>>,
+    webview: RefCell<Option<ICoreWebView2>>,
+    browser_pid: Cell<u32>,
     backend: Arc<SharedBackend>,
-    worker_tx: mpsc::Sender<BridgeJob>,
-    reply_rx: mpsc::Receiver<BridgeReplyMsg>,
-    sync_rx: mpsc::Receiver<SyncResult>,
-    jwt_rx: mpsc::Receiver<String>,
-    state: UiViewState,
-    layout: ToolbarLayout,
-    pending_print_on_load: bool,
-    tracking_mouse: bool,
+    reply_rx: RefCell<mpsc::Receiver<BridgeReplyMsg>>,
+    sync_rx: RefCell<mpsc::Receiver<SyncResult>>,
+    jwt_rx: RefCell<mpsc::Receiver<String>>,
+    state: RefCell<UiViewState>,
+    layout: RefCell<ToolbarLayout>,
+    pending_print_on_load: Cell<bool>,
+    tracking_mouse: Cell<bool>,
 }
 
 impl UiHost {
-    fn refresh_state_from_storage(&mut self) {
+    fn refresh_state_from_storage(&self) {
         let prefs = self.backend.storage.get_prefs();
         let sys_online = self.backend.system_online.load(Ordering::SeqCst);
         let chars = self.backend.storage.get_all_characters();
@@ -126,24 +150,33 @@ impl UiHost {
                 server_updated_at: c.conflict_server_updated_at.clone(),
             })
             .collect();
+        let spells_count = self.backend.storage.count_spells();
+        let snapshot_status = self.backend.snapshot.get_status();
+        let is_syncing = self.backend.sync_engine.is_syncing();
+        let dpi = self.dpi.get();
 
-        let prev_header_h = ui::header_height(&self.state, self.dpi);
-        self.state.is_online = sys_online && !prefs.force_offline_mode;
-        self.state.is_syncing = self.backend.sync_engine.is_syncing();
-        self.state.prefs = prefs;
-        self.state.snapshot = self.backend.snapshot.get_status();
-        self.state.total_characters = chars.len();
-        self.state.dirty_characters = chars
-            .iter()
-            .filter(|c| c.sync_state == SyncState::Dirty)
-            .count();
-        self.state.conflicts = conflicts;
-        self.state.spells_count = self.backend.storage.count_spells();
-        if self.state.current_url.is_empty() {
-            self.state.current_url = INITIAL_URL.to_string();
-        }
-        let next_header_h = ui::header_height(&self.state, self.dpi);
-        if next_header_h != prev_header_h {
+        let (height_changed, _is_online) = {
+            let mut state = self.state.borrow_mut();
+            let prev_header_h = ui::header_height(&state, dpi);
+            state.is_online = sys_online && !prefs.force_offline_mode;
+            state.is_syncing = is_syncing;
+            state.prefs = prefs;
+            state.snapshot = snapshot_status;
+            state.total_characters = chars.len();
+            state.dirty_characters = chars
+                .iter()
+                .filter(|c| c.sync_state == SyncState::Dirty)
+                .count();
+            state.conflicts = conflicts;
+            state.spells_count = spells_count;
+            if state.current_url.is_empty() {
+                state.current_url = INITIAL_URL.to_string();
+            }
+            let next_header_h = ui::header_height(&state, dpi);
+            (next_header_h != prev_header_h, state.is_online)
+        };
+
+        if height_changed {
             self.resize_webview();
         }
         self.sync_offline_chrome_script();
@@ -151,16 +184,20 @@ impl UiHost {
     }
 
     fn resize_webview(&self) {
-        let Some(ref ctrl) = self.controller else {
+        let ctrl = self.controller.borrow().clone();
+        let Some(ctrl) = ctrl else {
             return;
+        };
+        let top = {
+            let state = self.state.borrow();
+            ui::header_height(&state, self.dpi.get())
         };
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
-            let top = ui::header_height(&self.state, self.dpi).min(rc.bottom);
             let _ = ctrl.SetBounds(RECT {
                 left: 0,
-                top,
+                top: top.min(rc.bottom),
                 right: rc.right,
                 bottom: rc.bottom,
             });
@@ -168,10 +205,11 @@ impl UiHost {
     }
 
     fn sync_offline_chrome_script(&self) {
-        let Some(ref wv) = self.webview else {
+        let wv = self.webview.borrow().clone();
+        let Some(wv) = wv else {
             return;
         };
-        let hide = !self.state.is_online;
+        let hide = !self.state.borrow().is_online;
         let script = ui::to_wide(&format!(
             "window.__lssSetOfflineChrome && window.__lssSetOfflineChrome({hide});"
         ));
@@ -181,7 +219,8 @@ impl UiHost {
     }
 
     fn sync_jwt_cookie_to_webview(&self) {
-        let Some(ref wv) = self.webview else {
+        let wv = self.webview.borrow().clone();
+        let Some(wv) = wv else {
             return;
         };
         let prefs = self.backend.storage.get_prefs();
@@ -211,12 +250,18 @@ impl UiHost {
     }
 
     fn request_cookie_jwt_extraction(&self) {
-        let Some(ref wv) = self.webview else {
-            return;
-        };
-        if !self.state.current_url.starts_with("https://longstoryshort.app") {
+        if !self
+            .state
+            .borrow()
+            .current_url
+            .starts_with("https://longstoryshort.app")
+        {
             return;
         }
+        let wv = self.webview.borrow().clone();
+        let Some(wv) = wv else {
+            return;
+        };
         let Ok(wv2) = wv.cast::<ICoreWebView2_2>() else {
             return;
         };
@@ -224,7 +269,7 @@ impl UiHost {
             return;
         };
         let jwt_tx = self.backend.jwt_tx.clone();
-        let hwnd_raw = self.backend.hwnd_raw;
+        let backend = self.backend.clone();
         let handler = GetCookiesCompletedHandler::create(Box::new(move |err, list| {
             if err.is_err() {
                 return Ok(());
@@ -257,12 +302,7 @@ impl UiHost {
                                     && clean != "undefined"
                                 {
                                     let _ = jwt_tx.send(clean);
-                                    let _ = PostMessageW(
-                                        Some(HWND(hwnd_raw as *mut _)),
-                                        WM_APP_COOKIE_JWT,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
+                                    backend.post_ui(WM_APP_COOKIE_JWT);
                                 }
                             }
                             break;
@@ -277,7 +317,7 @@ impl UiHost {
         }
     }
 
-    fn start_sync(&mut self, include_snapshot: bool) {
+    fn start_sync(&self, include_snapshot: bool) {
         let prefs = self.backend.storage.get_prefs();
         if prefs.force_offline_mode {
             self.set_banner(Some("Отключите автономный режим для синхронизации"));
@@ -293,9 +333,8 @@ impl UiHost {
             return;
         }
 
-        self.state.is_syncing = true;
+        self.state.borrow_mut().is_syncing = true;
         self.set_banner(Some("Синхронизация с аккаунтом LSS..."));
-        ui::invalidate_toolbar(self.hwnd);
 
         let backend = self.backend.clone();
         std::thread::spawn(move || {
@@ -305,27 +344,35 @@ impl UiHost {
         });
     }
 
-    fn on_authenticated_session_active(&mut self) {
+    fn on_authenticated_session_active(&self) {
         self.refresh_state_from_storage();
-        if !self.state.is_syncing
-            && self.state.is_online
-            && (!self.state.snapshot.is_ready || self.state.prefs.last_full_sync_at_ms == 0)
-        {
+        let should_sync = {
+            let st = self.state.borrow();
+            !st.is_syncing
+                && st.is_online
+                && (!st.snapshot.is_ready || st.prefs.last_full_sync_at_ms == 0)
+        };
+        if should_sync {
             self.start_sync(true);
         }
     }
 
-    fn trigger_offline_print(&mut self, char_id: &str) {
-        let Some(ref wv) = self.webview else {
-            return;
-        };
-        if !self.state.current_url.contains("/characters/builder/") {
-            self.pending_print_on_load = true;
-            let url = ui::to_wide(&format!(
-                "https://longstoryshort.app/characters/builder/{char_id}/"
-            ));
-            unsafe {
-                let _ = wv.Navigate(PCWSTR(url.as_ptr()));
+    fn trigger_offline_print(&self, char_id: &str) {
+        let is_builder = self
+            .state
+            .borrow()
+            .current_url
+            .contains("/characters/builder/");
+        if !is_builder {
+            self.pending_print_on_load.set(true);
+            let wv = self.webview.borrow().clone();
+            if let Some(wv) = wv {
+                let url = ui::to_wide(&format!(
+                    "https://longstoryshort.app/characters/builder/{char_id}/"
+                ));
+                unsafe {
+                    let _ = wv.Navigate(PCWSTR(url.as_ptr()));
+                }
             }
         } else {
             self.print_current_page();
@@ -333,29 +380,36 @@ impl UiHost {
     }
 
     fn print_current_page(&self) {
-        if let Some(ref wv) = self.webview {
+        let wv = self.webview.borrow().clone();
+        if let Some(wv) = wv {
             unsafe {
                 let _ = wv.ExecuteScript(w!("window.print();"), None);
             }
         }
     }
 
-    fn set_banner(&mut self, msg: Option<&str>) {
-        let prev_h = ui::header_height(&self.state, self.dpi);
-        self.state.banner_message = msg.map(|s| s.to_string());
-        let next_h = ui::header_height(&self.state, self.dpi);
-        if next_h != prev_h {
+    fn set_banner(&self, msg: Option<&str>) {
+        let dpi = self.dpi.get();
+        let height_changed = {
+            let mut state = self.state.borrow_mut();
+            let prev_h = ui::header_height(&state, dpi);
+            state.banner_message = msg.map(|s| s.to_string());
+            let next_h = ui::header_height(&state, dpi);
+            next_h != prev_h
+        };
+        if height_changed {
             self.resize_webview();
         }
         ui::invalidate_toolbar(self.hwnd);
     }
 
-    fn handle_action(&mut self, action: UiAction) {
+    fn handle_action(&self, action: UiAction) {
         match action {
             UiAction::None => {}
             UiAction::GoHome => {
                 self.sync_jwt_cookie_to_webview();
-                if let Some(ref wv) = self.webview {
+                let wv = self.webview.borrow().clone();
+                if let Some(wv) = wv {
                     let url_w = ui::to_wide(INITIAL_URL);
                     unsafe {
                         let _ = wv.Navigate(PCWSTR(url_w.as_ptr()));
@@ -364,14 +418,16 @@ impl UiHost {
             }
             UiAction::Reload => {
                 self.sync_jwt_cookie_to_webview();
-                if let Some(ref wv) = self.webview {
+                let wv = self.webview.borrow().clone();
+                if let Some(wv) = wv {
                     unsafe {
                         let _ = wv.Reload();
                     }
                 }
             }
             UiAction::OpenSignIn => {
-                if let Some(ref wv) = self.webview {
+                let wv = self.webview.borrow().clone();
+                if let Some(wv) = wv {
                     unsafe {
                         let _ = wv.Navigate(w!(
                             "https://longstoryshort.app/characters/list/?signin=true"
@@ -397,15 +453,29 @@ impl UiHost {
             UiAction::PrintPdf => {
                 self.print_current_page();
             }
-            UiAction::ShowOfflineDetails => {}
+            UiAction::ShowOfflineDetails => {
+                let state_snap = self.state.borrow().clone();
+                let root = self
+                    .backend
+                    .storage
+                    .data_root
+                    .to_string_lossy()
+                    .into_owned();
+                let next = ui::show_offline_details_dialog(self.hwnd, &state_snap, &root);
+                self.handle_action(next);
+            }
             UiAction::ResolveConflict(index, resolution) => {
-                let Some(char_id) = self.state.conflicts.get(index).map(|c| c.id.clone()) else {
+                let char_id = {
+                    let st = self.state.borrow();
+                    st.conflicts.get(index).map(|c| c.id.clone())
+                };
+                let Some(char_id) = char_id else {
                     return;
                 };
                 if self.backend.sync_engine.is_syncing() {
                     return;
                 }
-                self.state.is_syncing = true;
+                self.state.borrow_mut().is_syncing = true;
                 self.set_banner(Some("Разрешение конфликта..."));
                 let backend = self.backend.clone();
                 std::thread::spawn(move || {
@@ -415,8 +485,13 @@ impl UiHost {
                 });
             }
             UiAction::OpenDataDir => {
-                let root = self.backend.storage.data_root.to_string_lossy().into_owned();
-                ui::open_url_or_path(&root);
+                let root = self
+                    .backend
+                    .storage
+                    .data_root
+                    .to_string_lossy()
+                    .into_owned();
+                ui::open_folder(&root);
             }
             UiAction::DismissBanner => {
                 self.set_banner(None);
@@ -424,24 +499,31 @@ impl UiHost {
         }
     }
 
-    fn drain_async_queues(&mut self) {
-        while let Ok(msg) = self.reply_rx.try_recv() {
-            if let Some(ref wv) = self.webview {
-                let wide = ui::to_wide(&msg.reply_json);
-                unsafe {
-                    let _ = wv.PostWebMessageAsString(PCWSTR(wide.as_ptr()));
+    fn drain_async_queues(&self) {
+        let replies: Vec<BridgeReplyMsg> = self.reply_rx.borrow().try_iter().collect();
+        if !replies.is_empty() {
+            let wv = self.webview.borrow().clone();
+            for msg in replies {
+                if let Some(ref wv) = wv {
+                    let wide = ui::to_wide(&msg.reply_json);
+                    unsafe {
+                        let _ = wv.PostWebMessageAsString(PCWSTR(wide.as_ptr()));
+                    }
                 }
-            }
-            for eff in msg.effects {
-                match eff {
-                    RouterSideEffect::Authenticated => self.on_authenticated_session_active(),
-                    RouterSideEffect::OfflinePdfRequested(id) => self.trigger_offline_print(&id),
-                    RouterSideEffect::DirtyPatchQueued => self.refresh_state_from_storage(),
+                for eff in msg.effects {
+                    match eff {
+                        RouterSideEffect::Authenticated => self.on_authenticated_session_active(),
+                        RouterSideEffect::OfflinePdfRequested(id) => {
+                            self.trigger_offline_print(&id)
+                        }
+                        RouterSideEffect::DirtyPatchQueued => self.refresh_state_from_storage(),
+                    }
                 }
             }
         }
 
-        while let Ok(res) = self.sync_rx.try_recv() {
+        let syncs: Vec<SyncResult> = self.sync_rx.borrow().try_iter().collect();
+        for res in syncs {
             self.refresh_state_from_storage();
             match res {
                 SyncResult::Success {
@@ -468,7 +550,8 @@ impl UiHost {
             }
         }
 
-        while let Ok(jwt) = self.jwt_rx.try_recv() {
+        let jwts: Vec<String> = self.jwt_rx.borrow().try_iter().collect();
+        for jwt in jwts {
             let prefs = self.backend.storage.get_prefs();
             if prefs.jwt.as_deref() != Some(jwt.as_str()) {
                 self.backend.storage.set_jwt(Some(&jwt));
@@ -503,6 +586,8 @@ fn main() {
 
     let initial_online = net_monitor::check_currently_online();
     let system_online = Arc::new(AtomicBool::new(initial_online));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_cv = Arc::new((Mutex::new(false), Condvar::new()));
 
     let hwnd = create_main_window();
     if hwnd.0.is_null() {
@@ -510,7 +595,8 @@ fn main() {
     }
     enable_dark_titlebar(hwnd);
 
-    let (worker_tx, worker_rx) = mpsc::channel::<BridgeJob>();
+    let (worker_tx_raw, worker_rx) = mpsc::channel::<BridgeJob>();
+    let worker_tx = Arc::new(Mutex::new(Some(worker_tx_raw)));
     let (reply_tx, reply_rx) = mpsc::channel::<BridgeReplyMsg>();
     let (sync_tx, sync_rx) = mpsc::channel::<SyncResult>();
     let (jwt_tx, jwt_rx) = mpsc::channel::<String>();
@@ -521,23 +607,33 @@ fn main() {
         sync_engine,
         router,
         system_online: system_online.clone(),
+        shutdown_flag: shutdown_flag.clone(),
+        shutdown_cv: shutdown_cv.clone(),
         hwnd_raw: hwnd.0 as isize,
+        worker_tx: worker_tx.clone(),
         reply_tx,
         sync_tx,
         jwt_tx,
     });
 
     // Fixed 4-thread pool for bridge API handling
-    let shared_rx = Arc::new(std::sync::Mutex::new(worker_rx));
+    let shared_rx = Arc::new(Mutex::new(worker_rx));
+    let mut worker_handles = Vec::with_capacity(5);
     for _ in 0..4 {
         let rx = shared_rx.clone();
         let b = backend.clone();
-        std::thread::spawn(move || loop {
+        worker_handles.push(std::thread::spawn(move || loop {
+            if b.shutdown_flag.load(Ordering::SeqCst) {
+                break;
+            }
             let job = {
                 let guard = rx.lock().unwrap();
                 guard.recv().ok()
             };
             let Some(job) = job else { break };
+            if b.shutdown_flag.load(Ordering::SeqCst) {
+                break;
+            }
             let sys_online = b.system_online.load(Ordering::SeqCst);
             let (resp, effects) = b.router.handle_api_call(
                 &job.method,
@@ -557,23 +653,27 @@ fn main() {
             .to_string();
             let _ = b.reply_tx.send(BridgeReplyMsg { reply_json, effects });
             b.post_ui(WM_APP_BRIDGE_REPLY);
-        });
+        }));
     }
 
-    // Lightweight background network monitor
+    // Interruptible background network monitor
     {
         let b = backend.clone();
-        std::thread::spawn(move || {
+        worker_handles.push(std::thread::spawn(move || {
             let mut prev = initial_online;
             loop {
-                std::thread::sleep(Duration::from_secs(2));
+                if wait_or_shutdown(&b.shutdown_cv, Duration::from_secs(2)) {
+                    break;
+                }
                 let now = net_monitor::check_currently_online();
                 if now != prev {
                     prev = now;
                     b.system_online.store(now, Ordering::SeqCst);
                     b.post_ui(WM_APP_NETWORK_CHANGED);
                     if now && !b.storage.get_prefs().force_offline_mode {
-                        std::thread::sleep(Duration::from_millis(1500));
+                        if wait_or_shutdown(&b.shutdown_cv, Duration::from_millis(1500)) {
+                            break;
+                        }
                         if net_monitor::check_currently_online()
                             && !b.storage.get_prefs().force_offline_mode
                             && b.storage.get_prefs().jwt.is_some()
@@ -586,43 +686,39 @@ fn main() {
                     }
                 }
             }
-        });
+        }));
     }
 
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let host = Rc::new(RefCell::new(UiHost {
+    let host = Rc::new(UiHost {
         hwnd,
-        dpi,
-        controller: None,
-        webview: None,
+        dpi: Cell::new(dpi),
+        controller: RefCell::new(None),
+        webview: RefCell::new(None),
+        browser_pid: Cell::new(0),
         backend: backend.clone(),
-        worker_tx,
-        reply_rx,
-        sync_rx,
-        jwt_rx,
-        state: UiViewState {
+        reply_rx: RefCell::new(reply_rx),
+        sync_rx: RefCell::new(sync_rx),
+        jwt_rx: RefCell::new(jwt_rx),
+        state: RefCell::new(UiViewState {
             current_url: INITIAL_URL.to_string(),
             ..Default::default()
-        },
-        layout: ToolbarLayout::default(),
-        pending_print_on_load: false,
-        tracking_mouse: false,
-    }));
-    host.borrow_mut().refresh_state_from_storage();
+        }),
+        layout: RefCell::new(ToolbarLayout::default()),
+        pending_print_on_load: Cell::new(false),
+        tracking_mouse: Cell::new(false),
+    });
+    host.refresh_state_from_storage();
 
     unsafe {
-        SetWindowLongPtrW(
-            hwnd,
-            GWLP_USERDATA,
-            Rc::into_raw(host.clone()) as isize,
-        );
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(host.clone()) as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
     }
 
-    if let Err(err) = init_webview2(&host) {
+    if let Err(_err) = init_webview2(&host) {
+        backend.signal_shutdown();
         ui::show_missing_webview2_dialog(hwnd);
-        let _ = err;
         return;
     }
 
@@ -633,13 +729,90 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+
+    // Ensure background workers and WebView2 child browser tree exit cleanly
+    backend.signal_shutdown();
+    let browser_pid = host.browser_pid.get();
+    ensure_webview2_process_tree_closed(browser_pid);
+    std::process::exit(0);
 }
 
-fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
-    let (hwnd, backend) = {
-        let h = host_rc.borrow();
-        (h.hwnd, h.backend.clone())
-    };
+fn wait_or_shutdown(cv_pair: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let (lock, cv) = cv_pair;
+    let guard = lock.lock().unwrap();
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cv.wait_timeout(guard, duration).unwrap();
+    *guard
+}
+
+fn ensure_webview2_process_tree_closed(browser_pid: u32) {
+    if browser_pid == 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(proc_handle) = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            browser_pid,
+        ) {
+            let wait_res = WaitForSingleObject(proc_handle, 1500);
+            if wait_res != WAIT_OBJECT_0 {
+                terminate_process_tree(browser_pid);
+            }
+            let _ = CloseHandle(proc_handle);
+        }
+    }
+}
+
+fn terminate_process_tree(root_pid: u32) {
+    unsafe {
+        let mut descendants = Vec::new();
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut all_procs = Vec::new();
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    all_procs.push((pe.th32ProcessID, pe.th32ParentProcessID));
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+
+            let mut frontier = vec![root_pid];
+            while let Some(parent) = frontier.pop() {
+                for &(pid, ppid) in &all_procs {
+                    if ppid == parent && pid != 0 && pid != root_pid && !descendants.contains(&pid)
+                    {
+                        descendants.push(pid);
+                        frontier.push(pid);
+                    }
+                }
+            }
+        }
+
+        for pid in descendants {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(h, 0);
+                let _ = CloseHandle(h);
+            }
+        }
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, root_pid) {
+            let _ = TerminateProcess(h, 0);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn init_webview2(host: &Rc<UiHost>) -> windows::core::Result<()> {
+    let hwnd = host.hwnd;
+    let backend = host.backend.clone();
 
     let fixed_folder = find_fixed_webview2_folder(&backend.storage.data_root);
     let user_data_w = ui::to_wide(&backend.storage.webview_profile_dir.to_string_lossy());
@@ -701,6 +874,12 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
     };
 
     let webview = unsafe { controller.CoreWebView2()? };
+    let mut pid = 0u32;
+    unsafe {
+        let _ = webview.BrowserProcessId(&mut pid);
+    }
+    host.browser_pid.set(pid);
+
     unsafe {
         controller.SetIsVisible(true)?;
         let settings = webview.Settings()?;
@@ -721,7 +900,6 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
         )?;
     }
 
-    // Intercept HTTP/HTTPS resource loads for offline snapshot, assets, fonts, avatars, telemetry
     let env_for_req = unsafe {
         webview
             .cast::<ICoreWebView2_2>()
@@ -926,9 +1104,8 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
         }
     }
 
-    // Receive JS fetch bridge requests
     {
-        let worker_tx = host_rc.borrow().worker_tx.clone();
+        let tx_holder = backend.worker_tx.clone();
         let mut token = 0i64;
         unsafe {
             webview.add_WebMessageReceived(
@@ -942,13 +1119,15 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
                                 Value::String(s) => s,
                                 other => other.to_string(),
                             });
-                            let _ = worker_tx.send(BridgeJob {
-                                id: req.id,
-                                method: req.method.unwrap_or_else(|| "GET".to_string()),
-                                url: req.url.unwrap_or_default(),
-                                authorization: req.authorization,
-                                body: body_str,
-                            });
+                            if let Some(ref tx) = *tx_holder.lock().unwrap() {
+                                let _ = tx.send(BridgeJob {
+                                    id: req.id,
+                                    method: req.method.unwrap_or_else(|| "GET".to_string()),
+                                    url: req.url.unwrap_or_default(),
+                                    authorization: req.authorization,
+                                    body: body_str,
+                                });
+                            }
                         }
                     }
                     Ok(())
@@ -958,9 +1137,8 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
         }
     }
 
-    // Track SPA and page URL transitions + extract cookies + offline chrome styling
     {
-        let h = host_rc.clone();
+        let h = host.clone();
         let mut t1 = 0i64;
         unsafe {
             webview.add_SourceChanged(
@@ -969,11 +1147,10 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
                         let mut uri_pw = PWSTR(ptr::null_mut());
                         if wv.Source(&mut uri_pw).is_ok() {
                             let url = CoTaskMemPWSTR::from(uri_pw).to_string();
-                            let mut host = h.borrow_mut();
-                            host.state.current_url = url;
-                            host.sync_offline_chrome_script();
-                            host.request_cookie_jwt_extraction();
-                            ui::invalidate_toolbar(host.hwnd);
+                            h.state.borrow_mut().current_url = url;
+                            h.sync_offline_chrome_script();
+                            h.request_cookie_jwt_extraction();
+                            ui::invalidate_toolbar(h.hwnd);
                         }
                     }
                     Ok(())
@@ -984,32 +1161,36 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
     }
 
     {
-        let h = host_rc.clone();
+        let h = host.clone();
         let mut t2 = 0i64;
         unsafe {
             webview.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
-                    let mut host = h.borrow_mut();
                     if let Some(wv) = sender {
                         let mut uri_pw = PWSTR(ptr::null_mut());
                         if wv.Source(&mut uri_pw).is_ok() {
-                            host.state.current_url = CoTaskMemPWSTR::from(uri_pw).to_string();
+                            let url = CoTaskMemPWSTR::from(uri_pw).to_string();
+                            h.state.borrow_mut().current_url = url;
                         }
                     }
-                    host.sync_offline_chrome_script();
-                    host.request_cookie_jwt_extraction();
-                    if host.pending_print_on_load
-                        && host.state.current_url.contains("/characters/builder/")
-                    {
-                        host.pending_print_on_load = false;
-                        if let Some(ref wv_ref) = host.webview {
+                    h.sync_offline_chrome_script();
+                    h.request_cookie_jwt_extraction();
+                    let is_builder = h
+                        .state
+                        .borrow()
+                        .current_url
+                        .contains("/characters/builder/");
+                    if h.pending_print_on_load.get() && is_builder {
+                        h.pending_print_on_load.set(false);
+                        let wv_opt = h.webview.borrow().clone();
+                        if let Some(wv_ref) = wv_opt {
                             let _ = wv_ref.ExecuteScript(
                                 w!("setTimeout(function(){ window.print(); }, 1200);"),
                                 None,
                             );
                         }
                     }
-                    ui::invalidate_toolbar(host.hwnd);
+                    ui::invalidate_toolbar(h.hwnd);
                     Ok(())
                 })),
                 &mut t2,
@@ -1044,13 +1225,10 @@ fn init_webview2(host_rc: &Rc<RefCell<UiHost>>) -> windows::core::Result<()> {
         }
     }
 
-    {
-        let mut host = host_rc.borrow_mut();
-        host.controller = Some(controller);
-        host.webview = Some(webview.clone());
-        host.resize_webview();
-        host.sync_jwt_cookie_to_webview();
-    }
+    *host.controller.borrow_mut() = Some(controller);
+    *host.webview.borrow_mut() = Some(webview.clone());
+    host.resize_webview();
+    host.sync_jwt_cookie_to_webview();
 
     let init_w = ui::to_wide(INITIAL_URL);
     unsafe {
@@ -1161,9 +1339,8 @@ fn create_main_window() -> HWND {
 }
 
 fn enable_dark_titlebar(hwnd: HWND) {
-    let val: BOOL = TRUE_BOOL;
+    let val: BOOL = BOOL(1);
     unsafe {
-        // DWMWA_USE_IMMUTABLE_DARK_MODE = 20
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWINDOWATTRIBUTE(20),
@@ -1172,7 +1349,6 @@ fn enable_dark_titlebar(hwnd: HWND) {
         );
     }
 }
-const TRUE_BOOL: BOOL = BOOL(1);
 
 fn show_fatal_error(msg: &str) {
     let text_w = ui::to_wide(msg);
@@ -1187,74 +1363,70 @@ fn show_fatal_error(msg: &str) {
     }
 }
 
-extern "system" fn window_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
     if ptr == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let host_rc = unsafe { Rc::from_raw(ptr as *const RefCell<UiHost>) };
-    let keep = host_rc.clone();
-    std::mem::forget(host_rc);
+    let host = unsafe { Rc::from_raw(ptr as *const UiHost) };
+    let keep = host.clone();
+    std::mem::forget(host);
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let mut host = keep.borrow_mut();
-            let dpi = host.dpi;
-            let state = host.state.clone();
-            ui::paint_toolbar(hwnd, &state, &mut host.layout, dpi);
+            let dpi = keep.dpi.get();
+            let state_snap = keep.state.borrow().clone();
+            if let Ok(mut layout) = keep.layout.try_borrow_mut() {
+                ui::paint_toolbar(hwnd, &state_snap, &mut layout, dpi);
+            }
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
             let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            let dpi = keep.borrow().dpi;
+            let dpi = keep.dpi.get();
             mmi.ptMinTrackSize.x = ui::scale_px(520, dpi);
             mmi.ptMinTrackSize.y = ui::scale_px(420, dpi);
             LRESULT(0)
         }
         WM_SIZE => {
-            keep.borrow().resize_webview();
+            keep.resize_webview();
             ui::invalidate_toolbar(hwnd);
             LRESULT(0)
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
-            {
-                let mut host = keep.borrow_mut();
-                host.dpi = new_dpi.max(96);
-                let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                host.resize_webview();
+            keep.dpi.set(new_dpi.max(96));
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
+            keep.resize_webview();
             ui::invalidate_toolbar(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut host = keep.borrow_mut();
-            let hit = host.layout.hit_test(x, y);
-            if hit != host.layout.hovered {
-                host.layout.hovered = hit;
-                ui::invalidate_toolbar(hwnd);
-            }
-            if !host.tracking_mouse {
-                host.tracking_mouse = true;
+            let hit = {
+                let mut layout = keep.layout.borrow_mut();
+                let hit = layout.hit_test(x, y);
+                if hit != layout.hovered {
+                    layout.hovered = hit;
+                    ui::invalidate_toolbar(hwnd);
+                }
+                hit
+            };
+            if !keep.tracking_mouse.get() {
+                keep.tracking_mouse.set(true);
                 let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<
                         windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT,
@@ -1280,10 +1452,17 @@ extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            let mut host = keep.borrow_mut();
-            host.tracking_mouse = false;
-            if host.layout.hovered != HitTarget::None {
-                host.layout.hovered = HitTarget::None;
+            keep.tracking_mouse.set(false);
+            let changed = {
+                let mut layout = keep.layout.borrow_mut();
+                if layout.hovered != HitTarget::None {
+                    layout.hovered = HitTarget::None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
                 ui::invalidate_toolbar(hwnd);
             }
             LRESULT(0)
@@ -1291,18 +1470,18 @@ extern "system" fn window_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hit = keep.borrow().layout.hit_test(x, y);
-            let mut action = match hit {
+            let hit = keep.layout.borrow().hit_test(x, y);
+            let action = match hit {
                 HitTarget::Back => UiAction::GoHome,
                 HitTarget::Sync => {
-                    if keep.borrow().state.prefs.auth_required {
+                    if keep.state.borrow().prefs.auth_required {
                         UiAction::OpenSignIn
                     } else {
                         UiAction::SyncNow
                     }
                 }
                 HitTarget::Status => {
-                    let first_conflict = keep.borrow().state.conflicts.first().cloned();
+                    let first_conflict = keep.state.borrow().conflicts.first().cloned();
                     if let Some(c) = first_conflict {
                         ui::show_conflict_dialog(hwnd, &c, 0)
                     } else {
@@ -1310,48 +1489,33 @@ extern "system" fn window_proc(
                     }
                 }
                 HitTarget::Menu => {
-                    let (menu_rc, force_offline) = {
-                        let h = keep.borrow();
-                        (h.layout.menu_rect, h.state.prefs.force_offline_mode)
-                    };
+                    let menu_rc = keep.layout.borrow().menu_rect;
+                    let force_offline = keep.state.borrow().prefs.force_offline_mode;
                     ui::show_overflow_menu(hwnd, &menu_rc, force_offline)
                 }
                 HitTarget::BannerClose => UiAction::DismissBanner,
                 HitTarget::None => UiAction::None,
             };
-            if action == UiAction::ShowOfflineDetails {
-                let (state_snap, root) = {
-                    let h = keep.borrow();
-                    (
-                        h.state.clone(),
-                        h.backend.storage.data_root.to_string_lossy().into_owned(),
-                    )
-                };
-                action = ui::show_offline_details_dialog(hwnd, &state_snap, &root);
-            }
-            keep.borrow_mut().handle_action(action);
+            keep.handle_action(action);
             LRESULT(0)
         }
-        WM_APP_BRIDGE_REPLY
-        | WM_APP_SYNC_DONE
-        | WM_APP_COOKIE_JWT => {
-            keep.borrow_mut().drain_async_queues();
+        WM_APP_BRIDGE_REPLY | WM_APP_SYNC_DONE | WM_APP_COOKIE_JWT => {
+            keep.drain_async_queues();
             LRESULT(0)
         }
-        WM_APP_NETWORK_CHANGED
-        | WM_APP_REFRESH_UI => {
-            keep.borrow_mut().refresh_state_from_storage();
+        WM_APP_NETWORK_CHANGED | WM_APP_REFRESH_UI => {
+            keep.refresh_state_from_storage();
             LRESULT(0)
         }
         WM_CLOSE => {
-            {
-                let mut host = keep.borrow_mut();
-                if let Some(ctrl) = host.controller.take() {
-                    unsafe {
-                        let _ = ctrl.Close();
-                    }
+            keep.backend.signal_shutdown();
+            let ctrl = keep.controller.borrow_mut().take();
+            if let Some(ctrl) = ctrl {
+                unsafe {
+                    let _ = ctrl.Close();
                 }
             }
+            *keep.webview.borrow_mut() = None;
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -1360,7 +1524,7 @@ extern "system" fn window_proc(
         WM_NCDESTROY => {
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Rc::from_raw(ptr as *const RefCell<UiHost>));
+                drop(Rc::from_raw(ptr as *const UiHost));
                 PostQuitMessage(0);
             }
             LRESULT(0)
