@@ -21,6 +21,12 @@ release/
 build/
 */build/
 
+# Rust / Windows build & portable data artifacts
+windows/target/
+windows/dist/
+windows/**/LSSOfflineData/
+*.pdb
+
 # Local configuration file (sdk.dir, local overrides)
 local.properties
 
