@@ -25,7 +25,7 @@ pub struct CharacterAssetRequirements {
     pub avatar_urls: BTreeSet<String>,
 }
 
-const STRIP_FROM_CHARACTER_DOC: &[&str] = &["clientUpdatedAt", "sessionId"];
+const STRIP_FROM_CHARACTER_DOC: &[&str] = &["clientUpdatedAt", "sessionId", "_id", "updatedAt"];
 
 pub fn extract_id(raw_json: &str) -> Option<String> {
     serde_json::from_str::<Value>(raw_json)
@@ -39,7 +39,7 @@ pub fn extract_updated_at(raw_json: &str) -> Option<String> {
     serde_json::from_str::<Value>(raw_json)
         .ok()?
         .get("updatedAt")?
-        .as_str()
+        .as_str().filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
 }
 
@@ -129,7 +129,7 @@ pub fn apply_local_patch(
         if STRIP_FROM_CHARACTER_DOC.contains(&key.as_str()) {
             continue;
         }
-        if !is_sheet_patch {
+        if key != "data" && !(is_sheet_patch && key == "wizard") {
             metadata_keys.insert(key.clone(), value.clone());
         }
         merged.insert(key, value);

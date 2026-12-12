@@ -2,6 +2,8 @@
 
 mod core;
 mod storage;
+#[cfg(test)]
+mod sync_regression;
 mod sync;
 mod ui;
 mod webview;
@@ -63,7 +65,23 @@ struct BridgeRequestMsg {
     body: Option<Value>,
 }
 
+fn trusted_document(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some("longstoryshort.app")
+            && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+    })
+}
+
+fn trusted_webview(webview: &ICoreWebView2) -> bool {
+    let mut source = PWSTR(ptr::null_mut());
+    unsafe {
+        webview.Source(&mut source).is_ok()
+            && trusted_document(&CoTaskMemPWSTR::from(source).to_string())
+    }
+}
+
 struct BridgeJob {
+    document: u64,
     id: String,
     method: String,
     url: String,
@@ -72,6 +90,7 @@ struct BridgeJob {
 }
 
 struct BridgeReplyMsg {
+    document: u64,
     reply_json: String,
     effects: Vec<RouterSideEffect>,
 }
@@ -82,6 +101,7 @@ struct SharedBackend {
     sync_engine: SyncEngine,
     router: LocalApiRouter,
     system_online: Arc<AtomicBool>,
+    pending_upload: AtomicBool,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_cv: Arc<(Mutex<bool>, Condvar)>,
     hwnd_raw: isize,
@@ -125,6 +145,7 @@ struct UiHost {
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
     browser_pid: Cell<u32>,
+    document: Cell<u64>,
     backend: Arc<SharedBackend>,
     reply_rx: RefCell<mpsc::Receiver<BridgeReplyMsg>>,
     sync_rx: RefCell<mpsc::Receiver<SyncResult>>,
@@ -250,11 +271,7 @@ impl UiHost {
     }
 
     fn request_cookie_jwt_extraction(&self) {
-        if !self
-            .state
-            .borrow()
-            .current_url
-            .starts_with("https://longstoryshort.app")
+        if !trusted_document(&self.state.borrow().current_url)
         {
             return;
         }
@@ -350,7 +367,7 @@ impl UiHost {
             let st = self.state.borrow();
             !st.is_syncing
                 && st.is_online
-                && (!st.snapshot.is_ready || st.prefs.last_full_sync_at_ms == 0)
+                && (!st.snapshot.is_ready || st.prefs.last_full_sync_at_ms == 0 || st.dirty_characters > 0)
         };
         if should_sync {
             self.start_sync(true);
@@ -448,6 +465,7 @@ impl UiHost {
                     ));
                 } else {
                     self.set_banner(Some("Автономный режим выключен"));
+                    self.backend.pending_upload.store(true, Ordering::SeqCst);
                 }
             }
             UiAction::PrintPdf => {
@@ -465,6 +483,10 @@ impl UiHost {
                 self.handle_action(next);
             }
             UiAction::ResolveConflict(index, resolution) => {
+                if self.backend.storage.get_prefs().force_offline_mode {
+                    self.set_banner(Some("Отключите автономный режим для разрешения конфликта"));
+                    return;
+                }
                 let char_id = {
                     let st = self.state.borrow();
                     st.conflicts.get(index).map(|c| c.id.clone())
@@ -504,7 +526,9 @@ impl UiHost {
         if !replies.is_empty() {
             let wv = self.webview.borrow().clone();
             for msg in replies {
+                if msg.document != self.document.get() { continue; }
                 if let Some(ref wv) = wv {
+                    if !trusted_webview(wv) { continue; }
                     let wide = ui::to_wide(&msg.reply_json);
                     unsafe {
                         let _ = wv.PostWebMessageAsString(PCWSTR(wide.as_ptr()));
@@ -512,6 +536,16 @@ impl UiHost {
                 }
                 for eff in msg.effects {
                     match eff {
+                        RouterSideEffect::SignedOut => {
+                            if let Some(ref view) = wv {
+                                unsafe {
+                                    if let Ok(cm) = view.cast::<ICoreWebView2_2>().and_then(|v| v.CookieManager()) {
+                                        let _ = cm.DeleteCookies(w!("lss-jwt"), w!("https://longstoryshort.app/"));
+                                    }
+                                }
+                            }
+                            self.refresh_state_from_storage();
+                        }
                         RouterSideEffect::Authenticated => self.on_authenticated_session_active(),
                         RouterSideEffect::OfflinePdfRequested(id) => {
                             self.trigger_offline_print(&id)
@@ -554,9 +588,13 @@ impl UiHost {
         for jwt in jwts {
             let prefs = self.backend.storage.get_prefs();
             if prefs.jwt.as_deref() != Some(jwt.as_str()) {
-                self.backend.storage.set_jwt(Some(&jwt));
-                self.backend.storage.set_auth_required(false);
-                self.on_authenticated_session_active();
+                if let Some(tx) = self.backend.worker_tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(BridgeJob {
+                        document: self.document.get(), id: "cookie-session".into(),
+                        method: "GET".into(), url: "https://api.longstoryshort.app/auth/user/".into(),
+                        authorization: Some(format!("Bearer {jwt}")), body: None,
+                    });
+                }
             }
         }
     }
@@ -607,6 +645,7 @@ fn main() {
         sync_engine,
         router,
         system_online: system_online.clone(),
+        pending_upload: AtomicBool::new(true),
         shutdown_flag: shutdown_flag.clone(),
         shutdown_cv: shutdown_cv.clone(),
         hwnd_raw: hwnd.0 as isize,
@@ -642,6 +681,9 @@ fn main() {
                 job.body.as_deref(),
                 sys_online,
             );
+            if effects.iter().any(|e| matches!(e, RouterSideEffect::DirtyPatchQueued)) {
+                b.pending_upload.store(true, Ordering::SeqCst);
+            }
             let reply_json = serde_json::json!({
                 "id": job.id,
                 "passthrough": resp.passthrough,
@@ -651,7 +693,7 @@ fn main() {
                 "contentType": resp.content_type,
             })
             .to_string();
-            let _ = b.reply_tx.send(BridgeReplyMsg { reply_json, effects });
+            let _ = b.reply_tx.send(BridgeReplyMsg { document: job.document, reply_json, effects });
             b.post_ui(WM_APP_BRIDGE_REPLY);
         }));
     }
@@ -662,29 +704,21 @@ fn main() {
         worker_handles.push(std::thread::spawn(move || {
             let mut prev = initial_online;
             loop {
-                if wait_or_shutdown(&b.shutdown_cv, Duration::from_secs(2)) {
-                    break;
-                }
+                if wait_or_shutdown(&b.shutdown_cv, Duration::from_secs(2)) { break; }
                 let now = net_monitor::check_currently_online();
                 if now != prev {
                     prev = now;
                     b.system_online.store(now, Ordering::SeqCst);
                     b.post_ui(WM_APP_NETWORK_CHANGED);
-                    if now && !b.storage.get_prefs().force_offline_mode {
-                        if wait_or_shutdown(&b.shutdown_cv, Duration::from_millis(1500)) {
-                            break;
-                        }
-                        if net_monitor::check_currently_online()
-                            && !b.storage.get_prefs().force_offline_mode
-                            && b.storage.get_prefs().jwt.is_some()
-                            && !b.storage.get_dirty_characters().is_empty()
-                        {
-                            let res = b.sync_engine.flush_dirty_only();
-                            let _ = b.sync_tx.send(res);
-                            b.post_ui(WM_APP_SYNC_DONE);
-                        }
-                    }
+                    if now { b.pending_upload.store(true, Ordering::SeqCst); }
                 }
+                if !now || !b.pending_upload.swap(false, Ordering::SeqCst) { continue; }
+                let prefs = b.storage.get_prefs();
+                if prefs.force_offline_mode || prefs.jwt.is_none() || prefs.auth_required ||
+                    b.storage.get_dirty_characters().is_empty() { continue; }
+                let res = b.sync_engine.flush_dirty_only();
+                let _ = b.sync_tx.send(res);
+                b.post_ui(WM_APP_SYNC_DONE);
             }
         }));
     }
@@ -696,6 +730,7 @@ fn main() {
         controller: RefCell::new(None),
         webview: RefCell::new(None),
         browser_pid: Cell::new(0),
+        document: Cell::new(0),
         backend: backend.clone(),
         reply_rx: RefCell::new(reply_rx),
         sync_rx: RefCell::new(sync_rx),
@@ -1105,12 +1140,28 @@ fn init_webview2(host: &Rc<UiHost>) -> windows::core::Result<()> {
     }
 
     {
+        let host_doc = host.clone();
+        let mut token = 0i64;
+        unsafe {
+            webview.add_ContentLoading(
+                &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                    host_doc.document.set(host_doc.document.get().wrapping_add(1));
+                    Ok(())
+                })), &mut token,
+            )?;
+        }
+        let host_msg = host.clone();
         let tx_holder = backend.worker_tx.clone();
         let mut token = 0i64;
         unsafe {
             webview.add_WebMessageReceived(
-                &WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
-                    let Some(args) = args else { return Ok(()) };
+                &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+                    let mut source = PWSTR(ptr::null_mut());
+                    if args.Source(&mut source).is_err()
+                        || !trusted_document(&CoTaskMemPWSTR::from(source).to_string())
+                        || !trusted_webview(&sender)
+                    { return Ok(()); }
                     let mut msg_pw = PWSTR(ptr::null_mut());
                     if args.TryGetWebMessageAsString(&mut msg_pw).is_ok() {
                         let raw = CoTaskMemPWSTR::from(msg_pw).to_string();
@@ -1121,7 +1172,7 @@ fn init_webview2(host: &Rc<UiHost>) -> windows::core::Result<()> {
                             });
                             if let Some(ref tx) = *tx_holder.lock().unwrap() {
                                 let _ = tx.send(BridgeJob {
-                                    id: req.id,
+                                    document: host_msg.document.get(), id: req.id,
                                     method: req.method.unwrap_or_else(|| "GET".to_string()),
                                     url: req.url.unwrap_or_default(),
                                     authorization: req.authorization,

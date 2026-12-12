@@ -71,6 +71,12 @@ interface KvCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: KvCacheEntity)
 
+    @Query("DELETE FROM kv_cache WHERE cacheKey = :key")
+    suspend fun delete(key: String)
+
+    @Query("DELETE FROM kv_cache WHERE cacheKey LIKE '/%'")
+    suspend fun clearApiCache()
+
     @Query("DELETE FROM kv_cache")
     suspend fun deleteAll()
 }

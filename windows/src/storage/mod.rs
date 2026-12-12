@@ -31,7 +31,7 @@ impl SyncState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharacterRecord {
     pub id: String,
     pub raw_json: String,
@@ -80,7 +80,12 @@ impl Storage {
         let webview_profile_dir = data_root.join("WebView2Profile");
         let exports_dir = data_root.join("exports");
 
-        for dir in [&snapshots_root, &avatars_root, &webview_profile_dir, &exports_dir] {
+        for dir in [
+            &snapshots_root,
+            &avatars_root,
+            &webview_profile_dir,
+            &exports_dir,
+        ] {
             fs::create_dir_all(dir).map_err(|e| format!("create dir {dir:?}: {e}"))?;
         }
 
@@ -102,7 +107,12 @@ impl Storage {
         let avatars_root = temp_root.join("avatars");
         let webview_profile_dir = temp_root.join("WebView2Profile");
         let exports_dir = temp_root.join("exports");
-        for dir in [&snapshots_root, &avatars_root, &webview_profile_dir, &exports_dir] {
+        for dir in [
+            &snapshots_root,
+            &avatars_root,
+            &webview_profile_dir,
+            &exports_dir,
+        ] {
             fs::create_dir_all(dir).map_err(|e| format!("create dir {dir:?}: {e}"))?;
         }
         let conn = Connection::open_in_memory().map_err(|e| format!("sqlite mem: {e}"))?;
@@ -144,6 +154,9 @@ impl Storage {
                 conflict_server_updated_at TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS parked_characters AS
+                SELECT CAST(NULL AS TEXT) AS owner, characters.* FROM characters WHERE 0;
 
             CREATE TABLE IF NOT EXISTS spells (
                 cache_key TEXT PRIMARY KEY NOT NULL,
@@ -201,7 +214,12 @@ impl Storage {
     }
 
     pub fn get_character(&self, id: &str) -> Option<CharacterRecord> {
-        let guard = self.conn.lock().unwrap();
+        Self::read_character(&self.conn.lock().unwrap(), id)
+            .ok()
+            .flatten()
+    }
+
+    fn read_character(guard: &Connection, id: &str) -> Result<Option<CharacterRecord>, String> {
         guard
             .query_row(
                 "SELECT id, raw_json, base_server_json, base_updated_at, local_updated_at,
@@ -212,12 +230,25 @@ impl Storage {
                 map_character_row,
             )
             .optional()
-            .ok()
-            .flatten()
+            .map_err(|e| e.to_string())
     }
 
-    pub fn upsert_character(&self, c: &CharacterRecord) -> Result<(), String> {
-        let guard = self.conn.lock().unwrap();
+    pub fn update_character(
+        &self,
+        id: &str,
+        edit: impl FnOnce(Option<CharacterRecord>) -> Result<Option<CharacterRecord>, String>,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if let Some(record) = edit(Self::read_character(&tx, id)?)? {
+            Self::write_character(&tx, &record)?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn write_character(guard: &Connection, c: &CharacterRecord) -> Result<(), String> {
         guard
             .execute(
                 "INSERT INTO characters (
@@ -242,7 +273,11 @@ impl Storage {
                     c.base_server_json,
                     c.base_updated_at,
                     c.local_updated_at,
-                    if c.has_pending_sheet_patch { 1i64 } else { 0i64 },
+                    if c.has_pending_sheet_patch {
+                        1i64
+                    } else {
+                        0i64
+                    },
                     c.pending_metadata_json,
                     c.sync_state.as_str(),
                     c.conflict_server_json,
@@ -252,6 +287,123 @@ impl Storage {
             )
             .map_err(|e| format!("upsert character: {e}"))?;
         Ok(())
+    }
+
+    pub fn finish_conflict(
+        &self,
+        expected: &CharacterRecord,
+        original: Option<&CharacterRecord>,
+        copy: Option<&CharacterRecord>,
+        copy_key: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if Self::read_character(&tx, &expected.id)?.as_ref() != Some(expected) {
+            return Err("Лист изменился, повторите разрешение конфликта".into());
+        }
+        if let Some(record) = copy {
+            if Self::read_character(&tx, &record.id)?
+                .is_some_and(|c| c.sync_state != SyncState::Synced)
+            {
+                return Err("Копия уже изменена на устройстве".into());
+            }
+            Self::write_character(&tx, record)?;
+        }
+        if let Some(record) = original {
+            Self::write_character(&tx, record)?;
+        } else {
+            tx.execute("DELETE FROM characters WHERE id=?1", [&expected.id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.execute("DELETE FROM prefs WHERE k=?1", [copy_key])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn select_account(&self, session: Option<(&str, &str)>) -> Result<(), String> {
+        let next = match session {
+            Some((_, profile)) => Some(
+                crate::core::doc_merger::extract_id(profile)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Некорректный профиль LSS")?,
+            ),
+            None => None,
+        };
+        let mut conn = self.conn.lock().unwrap();
+        let switch = || -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let previous = tx
+                .query_row(
+                    "SELECT raw_json FROM kv_cache WHERE cache_key='/auth/user/'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|raw| crate::core::doc_merger::extract_id(&raw));
+            let token = tx
+                .query_row("SELECT v FROM prefs WHERE k='jwt'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            if previous != next || session.is_none() {
+                if previous.is_some()
+                    || session.is_none()
+                    || token.as_deref() != session.map(|p| p.0)
+                {
+                    tx.execute(
+                        "INSERT INTO parked_characters SELECT ?1, characters.* FROM characters",
+                        [&previous],
+                    )?;
+                    tx.execute("DELETE FROM characters", [])?;
+                }
+                tx.execute("DELETE FROM spells", [])?;
+                tx.execute("DELETE FROM kv_cache", [])?;
+                tx.execute("DELETE FROM prefs WHERE k='last_full_sync_ms'", [])?;
+                if let Some(owner) = next {
+                    tx.execute("INSERT INTO characters SELECT id,raw_json,base_server_json,base_updated_at,
+                        local_updated_at,has_pending_sheet_patch,pending_metadata_json,sync_state,
+                        conflict_server_json,conflict_server_updated_at,sort_order
+                        FROM parked_characters WHERE owner=?1", [&owner])?;
+                    tx.execute("DELETE FROM parked_characters WHERE owner=?1", [&owner])?;
+                }
+            }
+            if let Some((jwt, profile)) = session {
+                tx.execute(
+                    "INSERT OR REPLACE INTO kv_cache VALUES('/auth/user/',?1,?2)",
+                    params![profile, current_time_ms()],
+                )?;
+                tx.execute("INSERT OR REPLACE INTO prefs VALUES('jwt',?1)", [jwt])?;
+                tx.execute("DELETE FROM prefs WHERE k='auth_required'", [])?;
+            } else {
+                tx.execute("DELETE FROM prefs WHERE k='jwt'", [])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO prefs VALUES('auth_required','1')",
+                    [],
+                )?;
+            }
+            tx.commit()
+        };
+        switch().map_err(|e| e.to_string())
+    }
+
+    pub fn copy_id(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT v FROM prefs WHERE k=?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn save_copy_id(&self, key: &str, id: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO prefs VALUES(?1,?2)", [key, id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_dirty_characters(&self) -> Vec<CharacterRecord> {
@@ -283,7 +435,9 @@ impl Storage {
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("DELETE FROM characters WHERE sync_state = 'SYNCED' AND id NOT IN ({placeholders})");
+        let sql = format!(
+            "DELETE FROM characters WHERE sync_state = 'SYNCED' AND id NOT IN ({placeholders})"
+        );
         if let Ok(mut stmt) = guard.prepare(&sql) {
             let refs: Vec<&dyn rusqlite::ToSql> =
                 keep_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
@@ -327,7 +481,8 @@ impl Storage {
 
     pub fn get_all_spells(&self) -> Vec<CachedSpellRecord> {
         let guard = self.conn.lock().unwrap();
-        let Ok(mut stmt) = guard.prepare("SELECT spell_id, slug, edition, raw_json FROM spells") else {
+        let Ok(mut stmt) = guard.prepare("SELECT spell_id, slug, edition, raw_json FROM spells")
+        else {
             return Vec::new();
         };
         stmt.query_map([], |row| {
@@ -348,7 +503,9 @@ impl Storage {
     pub fn count_spells(&self) -> usize {
         let guard = self.conn.lock().unwrap();
         guard
-            .query_row("SELECT COUNT(*) FROM spells", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM spells", [], |row| {
+                row.get::<_, i64>(0)
+            })
             .unwrap_or(0)
             .max(0) as usize
     }
@@ -424,12 +581,16 @@ impl Storage {
         }
     }
 
+    #[cfg(test)]
     pub fn set_jwt(&self, jwt: Option<&str>) {
         self.set_pref("jwt", jwt.filter(|s| !s.trim().is_empty()));
     }
 
     pub fn set_active_snapshot_hash(&self, hash: Option<&str>) {
-        self.set_pref("active_snapshot_hash", hash.filter(|s| !s.trim().is_empty()));
+        self.set_pref(
+            "active_snapshot_hash",
+            hash.filter(|s| !s.trim().is_empty()),
+        );
     }
 
     pub fn set_last_full_sync_at_ms(&self, ms: i64) {

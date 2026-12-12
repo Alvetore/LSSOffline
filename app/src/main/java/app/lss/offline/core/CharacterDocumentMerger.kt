@@ -34,15 +34,16 @@ data class CharacterAssetRequirements(
 object CharacterDocumentMerger {
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val STRIP_FROM_CHARACTER_DOC = setOf("clientUpdatedAt", "sessionId")
+    private val STRIP_FROM_CHARACTER_DOC = setOf("clientUpdatedAt", "sessionId", "_id", "updatedAt")
 
     fun extractId(rawJson: String): String? =
-        runCatching { json.parseToJsonElement(rawJson).jsonObject["_id"]?.jsonPrimitive?.content }
+        runCatching { json.parseToJsonElement(rawJson).jsonObject["_id"]?.jsonPrimitive?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() } }
             .getOrNull()
 
     fun extractUpdatedAt(rawJson: String): String? =
         runCatching {
-            json.parseToJsonElement(rawJson).jsonObject["updatedAt"]?.jsonPrimitive?.content
+            json.parseToJsonElement(rawJson).jsonObject["updatedAt"]?.jsonPrimitive
+                ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
     fun isNoOpPatch(existingCharJson: String?, patchBodyJson: String): Boolean {
@@ -101,7 +102,7 @@ object CharacterDocumentMerger {
         for ((key, value) in patchObj) {
             if (key in STRIP_FROM_CHARACTER_DOC) continue
             merged[key] = value
-            if (!isSheetPatch) {
+            if (key != "data" && !(isSheetPatch && key == "wizard")) {
                 metadataKeys[key] = value
             }
         }
@@ -118,6 +119,13 @@ object CharacterDocumentMerger {
             patchKind = patchKind,
             metadataKeys = metadataKeys
         )
+    }
+
+    fun copyMetadata(raw: String, pending: String?): String? {
+        val doc = json.parseToJsonElement(raw).jsonObject
+        val fields = doc.filterKeys { it in setOf("tags", "spells", "edition", "sheetEdition") }.toMutableMap()
+        if (pending != null) fields.putAll(json.parseToJsonElement(pending).jsonObject)
+        return fields.takeIf { it.isNotEmpty() }?.let { JsonObject(it).toString() }
     }
 
     fun buildSheetPatchBody(

@@ -46,7 +46,13 @@ class ApiBridgeController(
                 }
 
                 scope.launch(Dispatchers.IO) {
-                    val result = localApiRouter.handleApiCall(method, url, auth, body)
+                    val result = try {
+                        localApiRouter.handleApiCall(method, url, auth, body)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        BridgeHttpResponse(500, "Local API error", """{"statusCode":500}""")
+                    }
                     val replyJson = buildJsonObject {
                         put("id", reqId)
                         put("passthrough", result.passthrough)
@@ -57,6 +63,11 @@ class ApiBridgeController(
                     }.toString()
 
                     withContext(Dispatchers.Main) {
+                        if (result.passthrough && prefs.jwt == null && url.startsWith("https://api.longstoryshort.app/auth/logout")) {
+                            val cookies = CookieManager.getInstance()
+                            cookies.setCookie("https://longstoryshort.app", "lss-jwt=; Domain=.longstoryshort.app; Path=/; Max-Age=0; Secure")
+                            cookies.flush()
+                        }
                         runCatching { replyProxy.postMessage(replyJson) }
                     }
                 }
@@ -219,7 +230,7 @@ class ApiBridgeController(
                   ? input
                   : (input && input.url) ? input.url : String(input);
 
-                if (!rawUrl.startsWith('https://api.longstoryshort.app')) {
+                if (new URL(rawUrl, location.href).origin !== 'https://api.longstoryshort.app') {
                   return origFetch(input, init);
                 }
 

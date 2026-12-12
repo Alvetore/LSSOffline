@@ -10,6 +10,7 @@ enum class SyncState {
     CONFLICT
 }
 
+@kotlinx.serialization.Serializable
 @Entity(tableName = "characters")
 data class CharacterEntity(
     @PrimaryKey val id: String,

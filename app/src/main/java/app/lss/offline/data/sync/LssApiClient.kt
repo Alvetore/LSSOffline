@@ -117,6 +117,11 @@ class LssApiClient(
     val apiBaseUrl: String = DEFAULT_API_BASE,
     val webBaseUrl: String = DEFAULT_WEB_BASE
 ) {
+    // A disconnected response does not imply the server rejected the write.
+    private val writeClient by lazy {
+        okHttpClient.newBuilder().retryOnConnectionFailure(false).followRedirects(false).build()
+    }
+
     private val interactiveClient: OkHttpClient by lazy {
         okHttpClient.newBuilder()
             .connectTimeout(3, TimeUnit.SECONDS)
@@ -212,7 +217,7 @@ class LssApiClient(
         bodyJson: String?,
         jwt: String?
     ): String = withContext(Dispatchers.IO) {
-        executeWithRetry(url) {
+        val request: () -> String = {
             val builder = Request.Builder()
                 .url(url)
                 .header("Accept", "application/json")
@@ -226,7 +231,7 @@ class LssApiClient(
                 "POST" -> builder.post((bodyJson ?: "{}").toRequestBody(JSON_MEDIA))
                 else -> builder.method(method, bodyJson?.toRequestBody(JSON_MEDIA))
             }
-            okHttpClient.newCall(builder.build()).execute().use { resp ->
+            (if (method == "GET") okHttpClient else writeClient).newCall(builder.build()).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw ApiHttpException(resp.code, text.take(500))
@@ -234,6 +239,7 @@ class LssApiClient(
                 text
             }
         }
+        if (method == "GET") executeWithRetry(url, request) else request()
     }
 
     private suspend fun <T> executeWithRetry(url: String, block: () -> T): T {

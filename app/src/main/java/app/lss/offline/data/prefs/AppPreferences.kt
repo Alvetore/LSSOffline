@@ -68,10 +68,10 @@ class AppPreferences(
         }
 
     fun clearAuth() {
-        prefs.edit()
+        check(prefs.edit()
             .remove(KEY_JWT)
             .putBoolean(KEY_AUTH_REQUIRED, true)
-            .apply()
+            .commit()) { "Не удалось отключить старую сессию" }
         refresh()
     }
 

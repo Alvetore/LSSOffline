@@ -1,6 +1,8 @@
 package app.lss.offline.webview
 
 import android.content.Context
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import app.lss.offline.core.CachedSpellRecord
 import app.lss.offline.core.CharacterDocumentMerger
 import app.lss.offline.core.SpellQueryResolver
@@ -15,8 +17,6 @@ import app.lss.offline.data.sync.SyncEngine
 import app.lss.offline.data.sync.SyncWorker
 import java.net.URI
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 data class BridgeHttpResponse(
     val status: Int = 200,
@@ -51,24 +51,44 @@ class LocalApiRouter(
         authorizationHeader: String?,
         body: String?
     ): BridgeHttpResponse {
+        val uri = runCatching { URI(rawUrl.replace("[", "%5B").replace("]", "%5D")) }.getOrNull()
+        if (uri == null || uri.scheme != "https" || uri.host != "api.longstoryshort.app" ||
+            uri.port !in setOf(-1, 443) || uri.userInfo != null) return BridgeHttpResponse(passthrough = true)
         val jwtFromHeader = authorizationHeader
             ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
             ?.substring(7)
             ?.trim()
             ?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
 
-        if (jwtFromHeader != null && jwtFromHeader != prefs.jwt) {
-            prefs.jwt = jwtFromHeader
-            prefs.authRequired = false
+        val session = prefs.jwt
+        val jwt = jwtFromHeader ?: session
+        val online = !prefs.forceOfflineMode && networkMonitor.checkCurrentlyOnline()
+        val path = uri.rawPath.orEmpty()
+        if (path.startsWith("/auth/logout")) {
+            if (!online) return offlineUnavailable()
+            syncEngine.changeSession(session, null, null)
+            return BridgeHttpResponse(passthrough = true)
         }
-        val activeJwt = jwtFromHeader ?: prefs.jwt
+        if (path.trimEnd('/') == "/auth/user") {
+            val result = handleAuthUser(jwt, online, session)
+            return if (jwt == prefs.jwt) result else unauthorized()
+        }
+        if (jwt != prefs.jwt) return unauthorized()
+        if (jwt == null && !path.startsWith("/auth/") && !path.startsWith("/v2/auth/")) {
+            return if (online) BridgeHttpResponse(passthrough = true) else unauthorized()
+        }
+        val result = route(method, uri, body, jwt, online)
+        return if (prefs.jwt == jwt) result else unauthorized()
+    }
 
-        val uri = runCatching { URI(rawUrl.replace("[", "%5B").replace("]", "%5D")) }.getOrNull()
-            ?: return BridgeHttpResponse(passthrough = true)
+    private fun unauthorized() = BridgeHttpResponse(401, "Unauthorized", """{"statusCode":401}""")
+
+    private suspend fun route(
+        method: String, uri: URI, body: String?, activeJwt: String?, isOnline: Boolean
+    ): BridgeHttpResponse {
         val path = uri.rawPath ?: "/"
         val query = uri.rawQuery
         val pathWithQuery = if (query.isNullOrBlank()) path else "$path?$query"
-        val isOnline = !prefs.forceOfflineMode && networkMonitor.checkCurrentlyOnline()
 
         // Always pass through auth login/registration/password/avatar-upload flows when online
         if (path.startsWith("/auth/login") ||
@@ -78,7 +98,6 @@ class LocalApiRouter(
             path.startsWith("/auth/verify-email") ||
             path.startsWith("/auth/email") ||
             path.startsWith("/auth/bind") ||
-            path.startsWith("/auth/logout") ||
             path.startsWith("/files/avatar")
         ) {
             return if (isOnline) {
@@ -101,11 +120,6 @@ class LocalApiRouter(
                     passthrough = false
                 )
             }
-        }
-
-        // Auth user endpoint: protects local dirty edits from forced signout on expired JWT
-        if (path == "/auth/user/" || path == "/auth/user") {
-            return handleAuthUser(activeJwt, isOnline)
         }
 
         // Character list
@@ -193,7 +207,21 @@ class LocalApiRouter(
         }
     }
 
-    private suspend fun handleAuthUser(activeJwt: String?, isOnline: Boolean): BridgeHttpResponse {
+    private suspend fun handleAuthUser(activeJwt: String?, isOnline: Boolean, session: String?): BridgeHttpResponse {
+        if (activeJwt != session) {
+            if (!isOnline || activeJwt == null) return unauthorized()
+            return try {
+                val live = api.getApi("/auth/user/", activeJwt)
+                syncEngine.changeSession(session, activeJwt, live)
+                onAuthenticated?.invoke()
+                BridgeHttpResponse(body = live)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                unauthorized()
+            }
+        }
+        if (session == null) return unauthorized()
         val cachedUser = db.kvCacheDao().get("/auth/user/")?.rawJson
         val hasDirty = db.characterDao().getDirty().isNotEmpty() ||
             db.characterDao().getConflicts().isNotEmpty()
@@ -206,31 +234,17 @@ class LocalApiRouter(
             }
         }
 
-        if (activeJwt.isNullOrBlank()) {
-            return if (cachedUser != null && hasDirty) {
-                prefs.authRequired = true
-                BridgeHttpResponse(200, "OK", cachedUser)
-            } else {
-                BridgeHttpResponse(401, "Unauthorized", """{"statusCode":401,"message":"Unauthorized"}""")
-            }
-        }
-
         return try {
             val live = if (cachedUser != null) {
                 api.getApiFast("/auth/user/", activeJwt)
             } else {
                 api.getApi("/auth/user/", activeJwt)
             }
-            db.kvCacheDao().upsert(KvCacheEntity("/auth/user/", live, System.currentTimeMillis()))
-            val userId = runCatching {
-                json.parseToJsonElement(live).jsonObject["_id"]?.jsonPrimitive?.content
-            }.getOrNull()
-            if (!userId.isNullOrBlank()) {
-                prefs.authRequired = false
-                onAuthenticated?.invoke()
-            }
+            syncEngine.changeSession(session, activeJwt, live)
+            onAuthenticated?.invoke()
             BridgeHttpResponse(200, "OK", live)
         } catch (e: ApiHttpException) {
+            if (session != prefs.jwt) return unauthorized()
             if (e.statusCode == 401 && cachedUser != null && hasDirty) {
                 prefs.authRequired = true
                 BridgeHttpResponse(200, "OK", cachedUser)
@@ -239,6 +253,7 @@ class LocalApiRouter(
                 BridgeHttpResponse(e.statusCode, "Error", e.errorBody)
             }
         } catch (_: Exception) {
+            if (session != prefs.jwt) return unauthorized()
             if (cachedUser != null) {
                 BridgeHttpResponse(200, "OK", cachedUser)
             } else {
@@ -318,8 +333,7 @@ class LocalApiRouter(
             } else {
                 api.getApi("/character/$charId/", activeJwt)
             }
-            syncEngine.recordLiveServerCharacter(charId, live)
-            BridgeHttpResponse(200, "OK", live)
+            BridgeHttpResponse(body = syncEngine.recordLiveServerCharacter(charId, live, activeJwt, expected = existing))
         } catch (e: ApiHttpException) {
             if (existing != null && e.statusCode == 401) {
                 prefs.authRequired = true
@@ -342,10 +356,16 @@ class LocalApiRouter(
         activeJwt: String?,
         isOnline: Boolean
     ): BridgeHttpResponse {
-        val syntheticResp = syncEngine.applyLocalPatch(charId, body)
+        val syntheticResp = try {
+            syncEngine.applyLocalPatch(charId, body, activeJwt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return BridgeHttpResponse(500, "Save failed", """{"message":"Не удалось сохранить правку"}""")
+        }
 
         if (isOnline && !activeJwt.isNullOrBlank()) {
-            val liveResp = syncEngine.tryImmediateLivePatch(charId, body, activeJwt)
+            val liveResp = syncEngine.tryImmediateLivePatch(charId, activeJwt)
             if (liveResp != null) {
                 return BridgeHttpResponse(200, "OK", liveResp)
             }
@@ -368,7 +388,7 @@ class LocalApiRouter(
             try {
                 val live = api.getApi(pathWithQuery, activeJwt)
                 if (path == "/spells/custom/" || path == "/spells/classes/") {
-                    db.kvCacheDao().upsert(KvCacheEntity(pathWithQuery, live, System.currentTimeMillis()))
+                    cacheForSession(activeJwt, pathWithQuery, live)
                 }
                 return BridgeHttpResponse(200, "OK", live)
             } catch (_: Exception) {
@@ -449,11 +469,15 @@ class LocalApiRouter(
             } else {
                 api.getApi(pathWithQuery, activeJwt)
             }
-            db.kvCacheDao().upsert(KvCacheEntity(pathWithQuery, live, System.currentTimeMillis()))
+            cacheForSession(activeJwt, pathWithQuery, live)
             BridgeHttpResponse(200, "OK", live)
         } catch (_: Exception) {
             BridgeHttpResponse(200, "OK", cached ?: fallbackJson)
         }
+    }
+
+    private suspend fun cacheForSession(token: String, key: String, raw: String) = db.withTransaction {
+        if (prefs.jwt == token) db.kvCacheDao().upsert(KvCacheEntity(key, raw, System.currentTimeMillis()))
     }
 
     private fun offlineUnavailable(message: String = "Недоступно без интернета"): BridgeHttpResponse =

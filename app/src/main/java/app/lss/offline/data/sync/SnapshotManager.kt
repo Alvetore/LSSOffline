@@ -207,10 +207,12 @@ class SnapshotManager(
                 frontier = nextFrontier.filter { it !in downloaded }.toSet()
             }
 
+            val requiredAssets = downloaded.filter { it.endsWith(".js") || it.endsWith(".css") }
+            check(requiredAssets.any { it.endsWith(".js") }) { "В сборке отсутствуют скрипты" }
+            File(stagingDir, SNAPSHOT_MARKER).writeText(requiredAssets.joinToString("\n"))
             check(isSnapshotComplete(stagingDir)) {
                 "Downloaded Gatsby snapshot is incomplete for hash $hash"
             }
-            File(stagingDir, SNAPSHOT_MARKER).writeText("2")
 
             val finalDir = snapshotDir(hash)
             if (finalDir.exists()) finalDir.deleteRecursively()
@@ -249,13 +251,15 @@ class SnapshotManager(
             "assets/page-data/characters/digital/[id]/page-data.json",
             "assets/page-data/characters/builder/[id]/page-data.json"
         )
-        return required.all { rel ->
+        val assets = runCatching { File(dir, SNAPSHOT_MARKER).readLines() }.getOrNull() ?: return false
+        if (assets.none { it.endsWith(".js") }) return false
+        return (required + assets.map { "assets/" + it.removePrefix("/") }).all { rel ->
             val f = File(dir, rel)
-            f.exists() && f.length() > 0L
+            f.isFile && f.length() > 0L
         }
     }
 
     private companion object {
-        const val SNAPSHOT_MARKER = ".snapshot_v2"
+        const val SNAPSHOT_MARKER = ".snapshot_v3"
     }
 }

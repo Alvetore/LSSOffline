@@ -8,7 +8,7 @@ use crate::core::{gatsby_parser, url_router};
 use crate::storage::Storage;
 use crate::sync::api_client::LssApiClient;
 
-const SNAPSHOT_MARKER: &str = ".snapshot_v2";
+const SNAPSHOT_MARKER: &str = ".snapshot_v3";
 
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotStatus {
@@ -297,10 +297,14 @@ impl SnapshotManager {
                 .collect();
         }
 
+        let required_assets: Vec<_> = downloaded.iter()
+            .filter(|p| p.ends_with(".js") || p.ends_with(".css"))
+            .map(String::as_str).collect();
+        fs::write(staging_dir.join(SNAPSHOT_MARKER), required_assets.join("\n"))
+            .map_err(|e| e.to_string())?;
         if !Self::is_snapshot_complete(&staging_dir) {
             return Err(format!("Downloaded Gatsby snapshot is incomplete for hash {hash}"));
         }
-        fs::write(staging_dir.join(SNAPSHOT_MARKER), b"2").map_err(|e| e.to_string())?;
 
         let final_dir = self.snapshot_dir(&hash);
         if final_dir.exists() {
@@ -345,6 +349,12 @@ impl SnapshotManager {
             "assets/page-data/characters/digital/[id]/page-data.json",
             "assets/page-data/characters/builder/[id]/page-data.json",
         ];
+        let Ok(manifest) = fs::read_to_string(dir.join(SNAPSHOT_MARKER)) else { return false };
+        if !manifest.lines().any(|name| name.ends_with(".js")) ||
+            !manifest.lines().all(|name| {
+                let file = dir.join("assets").join(name.trim_start_matches('/'));
+                fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() > 0)
+            }) { return false; }
         required.iter().all(|rel| {
             let mut p = dir.to_path_buf();
             for part in rel.split('/') {

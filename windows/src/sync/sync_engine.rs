@@ -3,7 +3,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::core::doc_merger::{self, PatchKind};
 use crate::core::spell_resolver::CachedSpellRecord;
@@ -35,6 +35,7 @@ pub struct SyncEngine {
     pub api: LssApiClient,
     pub snapshot: SnapshotManager,
     sync_mutex: Arc<Mutex<()>>,
+    pub session: Arc<RwLock<()>>,
     is_syncing: Arc<AtomicBool>,
 }
 
@@ -45,6 +46,7 @@ impl SyncEngine {
             api,
             snapshot,
             sync_mutex: Arc::new(Mutex::new(())),
+            session: Arc::new(RwLock::new(())),
             is_syncing: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -53,141 +55,181 @@ impl SyncEngine {
         self.is_syncing.load(Ordering::SeqCst)
     }
 
-    pub fn apply_local_patch(&self, char_id: &str, patch_body_json: &str) -> Result<String, String> {
-        let existing = self.storage.get_character(char_id);
-        if let Some(ref ex) = existing {
-            if ex.sync_state == SyncState::Synced
-                && doc_merger::is_no_op_patch(Some(&ex.raw_json), patch_body_json)
-            {
-                let updated_at = ex
-                    .base_updated_at
-                    .clone()
-                    .unwrap_or_else(|| Utc::now().to_rfc3339());
-                return Ok(serde_json::json!({
-                    "_id": char_id,
-                    "updatedAt": updated_at
-                })
-                .to_string());
+    pub fn apply_local_patch(
+        &self,
+        char_id: &str,
+        patch_body_json: &str,
+    ) -> Result<String, String> {
+        let mut response = None;
+        self.storage.update_character(char_id, |existing| {
+            if let Some(ref ex) = existing {
+                if ex.sync_state == SyncState::Synced
+                    && doc_merger::is_no_op_patch(Some(&ex.raw_json), patch_body_json)
+                {
+                    let updated_at = ex
+                        .base_updated_at
+                        .clone()
+                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                    response = Some(
+                        serde_json::json!({
+                            "_id": char_id,
+                            "updatedAt": updated_at
+                        })
+                        .to_string(),
+                    );
+                    return Ok(None);
+                }
             }
-        }
 
-        let now_iso = Utc::now().to_rfc3339();
-        let merged = doc_merger::apply_local_patch(
-            existing.as_ref().map(|c| c.raw_json.as_str()),
-            char_id,
-            patch_body_json,
-            &now_iso,
-        )?;
+            let now_iso = Utc::now().to_rfc3339();
+            let merged = doc_merger::apply_local_patch(
+                existing.as_ref().map(|c| c.raw_json.as_str()),
+                char_id,
+                patch_body_json,
+                &now_iso,
+            )?;
 
-        let updated_meta = if merged.patch_kind == PatchKind::Metadata {
-            Some(doc_merger::merge_pending_metadata(
+            let updated_meta = if !merged.metadata_keys.is_empty() {
+                Some(doc_merger::merge_pending_metadata(
+                    existing
+                        .as_ref()
+                        .and_then(|c| c.pending_metadata_json.as_deref()),
+                    &merged.metadata_keys,
+                ))
+            } else {
                 existing
                     .as_ref()
-                    .and_then(|c| c.pending_metadata_json.as_deref()),
-                &merged.metadata_keys,
-            ))
-        } else {
-            existing.as_ref().and_then(|c| c.pending_metadata_json.clone())
-        };
+                    .and_then(|c| c.pending_metadata_json.clone())
+            };
 
-        let new_entity = CharacterRecord {
-            id: char_id.to_string(),
-            raw_json: merged.merged_character_json,
-            base_server_json: existing
-                .as_ref()
-                .and_then(|c| c.base_server_json.clone().or_else(|| Some(c.raw_json.clone()))),
-            base_updated_at: existing.as_ref().and_then(|c| {
-                c.base_updated_at
-                    .clone()
-                    .or_else(|| doc_merger::extract_updated_at(&c.raw_json))
-            }),
-            local_updated_at: Some(now_iso),
-            has_pending_sheet_patch: existing
-                .as_ref()
-                .map(|c| c.has_pending_sheet_patch)
-                .unwrap_or(false)
-                || merged.patch_kind == PatchKind::Sheet,
-            pending_metadata_json: updated_meta,
-            sync_state: if existing
-                .as_ref()
-                .map(|c| c.sync_state == SyncState::Conflict)
-                .unwrap_or(false)
-            {
-                SyncState::Conflict
-            } else {
-                SyncState::Dirty
-            },
-            conflict_server_json: existing.as_ref().and_then(|c| c.conflict_server_json.clone()),
-            conflict_server_updated_at: existing
-                .as_ref()
-                .and_then(|c| c.conflict_server_updated_at.clone()),
-            sort_order: existing.as_ref().map(|c| c.sort_order).unwrap_or(0),
-        };
-        self.storage.upsert_character(&new_entity)?;
-        Ok(merged.synthetic_response_json)
+            let new_entity = CharacterRecord {
+                id: char_id.to_string(),
+                raw_json: merged.merged_character_json,
+                base_server_json: existing.as_ref().and_then(|c| {
+                    c.base_server_json
+                        .clone()
+                        .or_else(|| Some(c.raw_json.clone()))
+                }),
+                base_updated_at: existing.as_ref().and_then(|c| c.base_updated_at.clone()),
+                local_updated_at: Some(now_iso),
+                has_pending_sheet_patch: existing
+                    .as_ref()
+                    .map(|c| c.has_pending_sheet_patch)
+                    .unwrap_or(false)
+                    || merged.patch_kind == PatchKind::Sheet,
+                pending_metadata_json: updated_meta,
+                sync_state: if existing
+                    .as_ref()
+                    .map(|c| c.sync_state == SyncState::Conflict)
+                    .unwrap_or(false)
+                {
+                    SyncState::Conflict
+                } else {
+                    SyncState::Dirty
+                },
+                conflict_server_json: existing
+                    .as_ref()
+                    .and_then(|c| c.conflict_server_json.clone()),
+                conflict_server_updated_at: existing
+                    .as_ref()
+                    .and_then(|c| c.conflict_server_updated_at.clone()),
+                sort_order: existing.as_ref().map(|c| c.sort_order).unwrap_or(0),
+            };
+            response = Some(merged.synthetic_response_json);
+            Ok(Some(new_entity))
+        })?;
+        response.ok_or_else(|| "Нет ответа на локальную правку".into())
     }
 
-    pub fn record_live_server_character(&self, char_id: &str, raw_char_json: &str) {
-        let existing = self.storage.get_character(char_id);
-        if let Some(ref ex) = existing {
-            if ex.sync_state != SyncState::Synced {
-                return;
-            }
+    pub fn change_session(
+        &self,
+        expected: Option<&str>,
+        session: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        let _sync = self.sync_mutex.lock().unwrap();
+        let _session = self.session.write().unwrap();
+        let current = self.storage.get_prefs().jwt;
+        if current.as_deref() != expected && current.as_deref() != session.map(|s| s.0) {
+            return Err("Сессия изменена".into());
         }
-        let updated_at = doc_merger::extract_updated_at(raw_char_json);
-        let _ = self.storage.upsert_character(&CharacterRecord {
-            id: char_id.to_string(),
-            raw_json: raw_char_json.to_string(),
-            base_server_json: Some(raw_char_json.to_string()),
-            base_updated_at: updated_at.clone(),
-            local_updated_at: updated_at,
+        self.storage.select_account(session)
+    }
+
+    fn synced(id: &str, raw: &str, order: i64) -> Result<CharacterRecord, String> {
+        if doc_merger::extract_id(raw).as_deref() != Some(id) {
+            return Err("Некорректный ID персонажа".into());
+        }
+        let ts = doc_merger::extract_updated_at(raw);
+        Ok(CharacterRecord {
+            id: id.into(),
+            raw_json: raw.into(),
+            base_server_json: Some(raw.into()),
+            base_updated_at: ts.clone(),
+            local_updated_at: ts,
             has_pending_sheet_patch: false,
             pending_metadata_json: None,
             sync_state: SyncState::Synced,
             conflict_server_json: None,
             conflict_server_updated_at: None,
-            sort_order: existing.map(|c| c.sort_order).unwrap_or(0),
-        });
+            sort_order: order,
+        })
     }
 
-    pub fn try_immediate_live_patch(
+    #[cfg(test)]
+    pub fn record_live_server_character(&self, id: &str, raw: &str) {
+        self.record_if_unchanged(id, raw, self.storage.get_character(id), None)
+            .unwrap();
+    }
+
+    pub fn record_if_unchanged(
         &self,
-        char_id: &str,
-        patch_body_json: &str,
-        jwt: Option<&str>,
-    ) -> Option<String> {
-        let jwt = jwt.filter(|s| !s.trim().is_empty())?;
-        if self.storage.get_prefs().force_offline_mode {
+        id: &str,
+        raw: &str,
+        expected: Option<CharacterRecord>,
+        order: Option<i64>,
+    ) -> Result<String, String> {
+        let mut result = raw.to_string();
+        self.storage.update_character(id, |current| {
+            if current != expected
+                || current
+                    .as_ref()
+                    .is_some_and(|c| c.sync_state != SyncState::Synced)
+            {
+                result = current.ok_or("Запись удалена")?.raw_json;
+                return Ok(None);
+            }
+            let order = order
+                .or_else(|| current.map(|c| c.sort_order))
+                .unwrap_or_default();
+            Self::synced(id, raw, order).map(Some)
+        })?;
+        Ok(result)
+    }
+
+    pub fn try_immediate_live_patch(&self, id: &str, jwt: Option<&str>) -> Option<String> {
+        let jwt = jwt?;
+        // Never block a local save behind a running full sync.
+        let _sync = self.sync_mutex.try_lock().ok()?;
+        let prefs = self.storage.get_prefs();
+        if prefs.force_offline_mode || prefs.jwt.as_deref() != Some(jwt) {
             return None;
         }
-        if let Some(existing) = self.storage.get_character(char_id) {
-            if existing.sync_state == SyncState::Conflict {
+        let row = self.storage.get_character(id)?;
+        if row.sync_state == SyncState::Dirty {
+            if let Err(e) = self.flush_one(row, jwt) {
+                if e.status_code() == Some(401) {
+                    self.storage.set_auth_required(true);
+                }
                 return None;
             }
         }
-        match self
-            .api
-            .patch_api(&format!("/character/{char_id}/"), patch_body_json, jwt)
-        {
-            Ok(server_resp) => {
-                if let Some(new_updated_at) = doc_merger::extract_updated_at(&server_resp) {
-                    if let Some(mut updated) = self.storage.get_character(char_id) {
-                        updated.base_updated_at = Some(new_updated_at);
-                        updated.base_server_json = Some(updated.raw_json.clone());
-                        updated.has_pending_sheet_patch = false;
-                        updated.pending_metadata_json = None;
-                        updated.sync_state = SyncState::Synced;
-                        let _ = self.storage.upsert_character(&updated);
-                    }
-                }
-                Some(server_resp)
-            }
-            Err(ApiClientError::Http { status: 401, .. }) => {
-                self.storage.set_auth_required(true);
-                None
-            }
-            Err(_) => None,
-        }
+        let current = self.storage.get_character(id)?;
+        (current.sync_state == SyncState::Synced).then(|| {
+            serde_json::json!({
+                "_id": id, "updatedAt": current.base_updated_at.or(current.local_updated_at)
+            })
+            .to_string()
+        })
     }
 
     pub fn sync_all(&self, include_snapshot: bool) -> SyncResult {
@@ -199,6 +241,9 @@ impl SyncEngine {
     }
 
     fn sync_all_inner(&self, include_snapshot: bool) -> SyncResult {
+        if let Err(e) = self.require_online() {
+            return SyncResult::Error(e.to_string());
+        }
         self.storage.set_last_sync_error(None);
         let Some(jwt) = self.storage.get_prefs().jwt else {
             self.storage.set_auth_required(true);
@@ -219,8 +264,12 @@ impl SyncEngine {
                 return SyncResult::Error(msg);
             }
         };
-        self.storage.set_auth_required(false);
-        self.storage.upsert_kv("/auth/user/", &user_json);
+        {
+            let _session = self.session.write().unwrap();
+            if let Err(e) = self.storage.select_account(Some((&jwt, &user_json))) {
+                return SyncResult::Error(e);
+            }
+        }
 
         if let Err(e) = self.flush_dirty_internal(&jwt) {
             if e.status_code() == Some(401) {
@@ -262,17 +311,31 @@ impl SyncEngine {
             }
         };
 
-        let list_arr = serde_json::from_str::<Value>(&list_json)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-
+        let Ok(Value::Array(list)) = serde_json::from_str::<Value>(&list_json) else {
+            return SyncResult::Error("Некорректный список персонажей".into());
+        };
         let mut server_ids = Vec::new();
-        for (index, elem) in list_arr.iter().enumerate() {
-            let Some(id) = elem.get("_id").and_then(|v| v.as_str()) else {
-                continue;
+        for row in list {
+            let Some(id) = row
+                .get("_id")
+                .and_then(Value::as_str)
+                .filter(|s| valid_id(s))
+            else {
+                return SyncResult::Error("Некорректный ID в списке персонажей".into());
             };
+            if server_ids.iter().any(|key| key == id) {
+                return SyncResult::Error("Повтор ID в списке персонажей".into());
+            }
             server_ids.push(id.to_string());
+        }
+        for (index, id) in server_ids.iter().enumerate() {
+            let before = self.storage.get_character(id);
+            if before
+                .as_ref()
+                .is_some_and(|c| c.sync_state != SyncState::Synced)
+            {
+                continue;
+            }
             let full_json = match self.api.get_api(&format!("/character/{id}/"), Some(&jwt)) {
                 Ok(s) => s,
                 Err(e) => {
@@ -288,29 +351,9 @@ impl SyncEngine {
             let _ = self.fetch_and_cache_kv(&format!("/character/{id}/permissions/"), &jwt, false);
             let _ = self.fetch_and_cache_kv(&format!("/vortex/character/{id}/groups"), &jwt, false);
 
-            let existing = self.storage.get_character(id);
-            if let Some(mut ex) = existing {
-                if ex.sync_state != SyncState::Synced {
-                    ex.sort_order = index as i64;
-                    let _ = self.storage.upsert_character(&ex);
-                    continue;
-                }
+            if let Err(e) = self.record_if_unchanged(id, &full_json, before, Some(index as i64)) {
+                return SyncResult::Error(e);
             }
-
-            let updated_at = doc_merger::extract_updated_at(&full_json);
-            let _ = self.storage.upsert_character(&CharacterRecord {
-                id: id.to_string(),
-                raw_json: full_json.clone(),
-                base_server_json: Some(full_json),
-                base_updated_at: updated_at.clone(),
-                local_updated_at: updated_at,
-                has_pending_sheet_patch: false,
-                pending_metadata_json: None,
-                sync_state: SyncState::Synced,
-                conflict_server_json: None,
-                conflict_server_updated_at: None,
-                sort_order: index as i64,
-            });
         }
 
         if server_ids.is_empty() {
@@ -346,7 +389,10 @@ impl SyncEngine {
                 self.storage.set_auth_required(true);
                 return SyncResult::AuthRequired;
             };
-            match self.flush_dirty_internal(&jwt) {
+            match self
+                .require_online()
+                .and_then(|_| self.flush_dirty_internal(&jwt))
+            {
                 Ok(()) => {
                     self.storage.set_last_sync_error(None);
                     SyncResult::Success {
@@ -392,65 +438,38 @@ impl SyncEngine {
         };
 
         let result: Result<(), ApiClientError> = (|| {
-            match resolution {
-                ConflictResolution::UseServer => {
-                    let server_json = match entity.conflict_server_json.clone() {
-                        Some(s) => s,
-                        None => self.api.get_api(&format!("/character/{char_id}/"), Some(&jwt))?,
-                    };
-                    let updated_at = doc_merger::extract_updated_at(&server_json);
-                    let mut next = entity.clone();
-                    next.raw_json = server_json.clone();
-                    next.base_server_json = Some(server_json);
-                    next.base_updated_at = updated_at.clone();
-                    next.local_updated_at = updated_at;
-                    next.has_pending_sheet_patch = false;
-                    next.pending_metadata_json = None;
-                    next.sync_state = SyncState::Synced;
-                    next.conflict_server_json = None;
-                    next.conflict_server_updated_at = None;
-                    let _ = self.storage.upsert_character(&next);
-                }
-                ConflictResolution::UseLocal => {
-                    let server_updated_at = match entity.conflict_server_updated_at.clone() {
-                        Some(s) => Some(s),
-                        None => {
-                            let s = self.api.get_api(&format!("/character/{char_id}/"), Some(&jwt))?;
-                            doc_merger::extract_updated_at(&s)
-                        }
-                    };
-                    self.push_character_patches(&entity, server_updated_at.as_deref(), &jwt)?;
-                }
-                ConflictResolution::KeepBoth => {
-                    let created_json = self.api.post_api("/character/create/", "{}", &jwt)?;
-                    let new_id = doc_merger::extract_id(&created_json).ok_or_else(|| {
-                        ApiClientError::Transport(
-                            "Server did not return _id for /character/create/".to_string(),
-                        )
-                    })?;
-                    let created_updated_at = doc_merger::extract_updated_at(&created_json);
-                    let mut copy_entity = entity.clone();
-                    copy_entity.id = new_id;
-                    copy_entity.base_updated_at = created_updated_at.clone();
-                    self.push_character_patches(&copy_entity, created_updated_at.as_deref(), &jwt)?;
-
-                    let server_json = match entity.conflict_server_json.clone() {
-                        Some(s) => s,
-                        None => self.api.get_api(&format!("/character/{char_id}/"), Some(&jwt))?,
-                    };
-                    let updated_at = doc_merger::extract_updated_at(&server_json);
-                    let mut orig = entity.clone();
-                    orig.raw_json = server_json.clone();
-                    orig.base_server_json = Some(server_json);
-                    orig.base_updated_at = updated_at.clone();
-                    orig.local_updated_at = updated_at;
-                    orig.has_pending_sheet_patch = false;
-                    orig.pending_metadata_json = None;
-                    orig.sync_state = SyncState::Synced;
-                    orig.conflict_server_json = None;
-                    orig.conflict_server_updated_at = None;
-                    let _ = self.storage.upsert_character(&orig);
-                }
+            self.require_online()?;
+            if entity.sync_state != SyncState::Conflict {
+                return Err("Конфликт уже разрешён".to_string().into());
+            }
+            let owner = self
+                .storage
+                .get_kv("/auth/user/")
+                .and_then(|s| doc_merger::extract_id(&s));
+            let key = format!("copy:{owner:?}:{char_id}");
+            let path = format!("/character/{char_id}/");
+            if resolution == ConflictResolution::UseLocal {
+                let server = self.api.get_api(&path, Some(&jwt))?;
+                self.push_character_patches(
+                    &entity,
+                    doc_merger::extract_updated_at(&server),
+                    &jwt,
+                )?;
+                self.storage.set_pref(&key, None);
+            } else {
+                let copy = if resolution == ConflictResolution::KeepBoth {
+                    Some(self.create_copy(&entity, &jwt, &key)?)
+                } else {
+                    None
+                };
+                self.require_online()?;
+                let orig = match self.api.get_api(&path, Some(&jwt)) {
+                    Ok(raw) => Some(Self::synced(char_id, &raw, entity.sort_order)?),
+                    Err(ApiClientError::Http { status: 404, .. }) if copy.is_some() => None,
+                    Err(e) => return Err(e),
+                };
+                self.storage
+                    .finish_conflict(&entity, orig.as_ref(), copy.as_ref(), &key)?;
             }
             Ok(())
         })();
@@ -466,105 +485,208 @@ impl SyncEngine {
         }
     }
 
-    fn flush_dirty_internal(&self, jwt: &str) -> Result<(), ApiClientError> {
-        for entity in self.storage.get_dirty_characters() {
-            let server_json = self
-                .api
-                .get_api(&format!("/character/{}/", entity.id), Some(jwt))?;
-            let server_updated_at = doc_merger::extract_updated_at(&server_json);
-
-            if let (Some(base), Some(srv)) = (
-                entity.base_updated_at.as_deref().filter(|s| !s.is_empty()),
-                server_updated_at.as_deref().filter(|s| !s.is_empty()),
-            ) {
-                if base != srv {
-                    let mut conflict = entity;
-                    conflict.sync_state = SyncState::Conflict;
-                    conflict.conflict_server_json = Some(server_json);
-                    conflict.conflict_server_updated_at = Some(srv.to_string());
-                    let _ = self.storage.upsert_character(&conflict);
-                    continue;
-                }
-            }
-
-            let target_ts = server_updated_at
-                .as_deref()
-                .or(entity.base_updated_at.as_deref());
-            match self.push_character_patches(&entity, target_ts, jwt) {
-                Ok(()) => {}
-                Err(ApiClientError::Http { status, .. }) if status == 409 || status == 412 => {
-                    let latest = self
-                        .api
-                        .get_api(&format!("/character/{}/", entity.id), Some(jwt))
-                        .ok();
-                    let latest_ts = latest
-                        .as_deref()
-                        .and_then(doc_merger::extract_updated_at);
-                    let mut conflict = entity;
-                    conflict.sync_state = SyncState::Conflict;
-                    conflict.conflict_server_json = latest;
-                    conflict.conflict_server_updated_at = latest_ts;
-                    let _ = self.storage.upsert_character(&conflict);
-                }
-                Err(e) => return Err(e),
-            }
+    fn require_online(&self) -> Result<(), ApiClientError> {
+        if self.storage.get_prefs().force_offline_mode {
+            return Err("Отключите автономный режим для синхронизации"
+                .to_string()
+                .into());
         }
         Ok(())
     }
 
+    fn create_copy(
+        &self,
+        row: &CharacterRecord,
+        jwt: &str,
+        key: &str,
+    ) -> Result<CharacterRecord, ApiClientError> {
+        let doc = serde_json::from_str::<Value>(&row.raw_json).map_err(|e| e.to_string())?;
+        if doc.get("data").is_none() {
+            return Err("Нет данных для копирования".to_string().into());
+        }
+        let sheet = doc_merger::build_sheet_patch_body(&row.raw_json, None);
+        let mut metadata = serde_json::Map::new();
+        for field in ["tags", "spells", "edition", "sheetEdition"] {
+            if let Some(value) = doc.get(field) {
+                metadata.insert(field.into(), value.clone());
+            }
+        }
+        if let Some(raw) = &row.pending_metadata_json {
+            metadata.extend(
+                serde_json::from_str::<serde_json::Map<String, Value>>(raw)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let mut parts = vec![sheet];
+        if !metadata.is_empty() {
+            parts.push(Value::Object(metadata).to_string());
+        }
+        let previous = self.storage.copy_id(key)?;
+        let created = match &previous {
+            Some(id) => self.api.get_api(&format!("/character/{id}/"), Some(jwt))?,
+            None => self
+                .api
+                .post_api("/character/create/", "{}", jwt)
+                .map_err(|e| match e {
+                    ApiClientError::Transport(_) => ApiClientError::Transport(
+                        "Ответ на создание копии потерян. Перед повтором проверьте список LSS"
+                            .into(),
+                    ),
+                    other => other,
+                })?,
+        };
+        let id = doc_merger::extract_id(&created)
+            .filter(|id| {
+                valid_id(id) && id != &row.id && previous.as_ref().is_none_or(|old| old == id)
+            })
+            .ok_or_else(|| "Не удалось подтвердить ID копии".to_string())?;
+        if previous.is_none() {
+            self.storage.save_copy_id(key, &id)?;
+        }
+        let mut ts = doc_merger::extract_updated_at(&created);
+        for fields in &parts {
+            ts = Some(self.patch_version(&id, fields, ts.as_deref(), jwt)?);
+        }
+        self.require_online()?;
+        let actual = self.api.get_api(&format!("/character/{id}/"), Some(jwt))?;
+        if !parts
+            .iter()
+            .all(|fields| doc_merger::is_no_op_patch(Some(&actual), fields))
+        {
+            return Err("Копия не совпадает с локальной версией. Конфликт сохранён"
+                .to_string()
+                .into());
+        }
+        Ok(Self::synced(&id, &actual, row.sort_order)?)
+    }
+
+    fn flush_dirty_internal(&self, jwt: &str) -> Result<(), ApiClientError> {
+        for row in self.storage.get_dirty_characters() {
+            self.flush_one(row, jwt)?;
+        }
+        Ok(())
+    }
+
+    fn flush_one(&self, row: CharacterRecord, jwt: &str) -> Result<(), ApiClientError> {
+        self.require_online()?;
+        let path = format!("/character/{}/", row.id);
+        let push = self.api.get_api(&path, Some(jwt)).and_then(|raw| {
+            if doc_merger::extract_id(&raw).as_ref() != Some(&row.id) {
+                return Err("Некорректный ответ LSS".to_string().into());
+            }
+            let ts = doc_merger::extract_updated_at(&raw);
+            if row.base_updated_at.is_some() && row.base_updated_at != ts {
+                return Ok(Some(raw));
+            }
+            self.push_character_patches(&row, ts, jwt)?;
+            Ok(None)
+        });
+        let server = match push {
+            Ok(None) => return Ok(()),
+            Ok(doc) => doc,
+            Err(ApiClientError::Http { status: 404, .. }) => None,
+            Err(ApiClientError::Http {
+                status: 409 | 412, ..
+            }) => self.api.get_api(&path, Some(jwt)).ok(),
+            Err(e) => return Err(e),
+        };
+        self.storage.update_character(&row.id, |current| {
+            let Some(mut item) = current else {
+                return Ok(None);
+            };
+            item.sync_state = SyncState::Conflict;
+            item.conflict_server_updated_at =
+                server.as_deref().and_then(doc_merger::extract_updated_at);
+            item.conflict_server_json = server;
+            Ok(Some(item))
+        })?;
+        Ok(())
+    }
+
+    fn patch_version(
+        &self,
+        id: &str,
+        fields: &str,
+        ts: Option<&str>,
+        jwt: &str,
+    ) -> Result<String, ApiClientError> {
+        self.require_online()?;
+        let path = format!("/character/{id}/");
+        let body = doc_merger::build_metadata_patch_body(fields, ts);
+        let resp = self.api.patch_api(&path, &body, jwt)?;
+        if doc_merger::extract_id(&resp).is_some_and(|echo| echo != id) {
+            return Err("Сервер подтвердил другой лист".to_string().into());
+        }
+        if let Some(ts) = doc_merger::extract_updated_at(&resp) {
+            return Ok(ts);
+        }
+        self.require_online()?;
+        let server = self.api.get_api(&path, Some(jwt))?;
+        doc_merger::extract_updated_at(&server)
+            .filter(|_| {
+                doc_merger::extract_id(&server).as_deref() == Some(id)
+                    && doc_merger::is_no_op_patch(Some(&server), fields)
+            })
+            .ok_or_else(|| ApiClientError::Transport("Сервер не подтвердил правку".into()))
+    }
+
     fn push_character_patches(
         &self,
-        entity: &CharacterRecord,
-        initial_server_updated_at: Option<&str>,
+        row: &CharacterRecord,
+        mut ts: Option<String>,
         jwt: &str,
     ) -> Result<(), ApiClientError> {
-        let mut current_updated_at = initial_server_updated_at.map(str::to_string);
-        if entity.has_pending_sheet_patch {
-            let sheet_body = doc_merger::build_sheet_patch_body(
-                &entity.raw_json,
-                current_updated_at.as_deref(),
-            );
-            let resp = self.api.patch_api(
-                &format!("/character/{}/", entity.id),
-                &sheet_body,
-                jwt,
-            )?;
-            if let Some(ts) = doc_merger::extract_updated_at(&resp) {
-                current_updated_at = Some(ts);
-            }
-        }
-        if let Some(ref pending_meta) = entity.pending_metadata_json {
-            if !pending_meta.trim().is_empty() {
-                let meta_body = doc_merger::build_metadata_patch_body(
-                    pending_meta,
-                    current_updated_at.as_deref(),
-                );
-                let resp = self.api.patch_api(
-                    &format!("/character/{}/", entity.id),
-                    &meta_body,
-                    jwt,
-                )?;
-                if let Some(ts) = doc_merger::extract_updated_at(&resp) {
-                    current_updated_at = Some(ts);
+        let sheet = row
+            .has_pending_sheet_patch
+            .then(|| doc_merger::build_sheet_patch_body(&row.raw_json, None));
+        for (is_sheet, fields) in [
+            (true, sheet.as_ref()),
+            (false, row.pending_metadata_json.as_ref()),
+        ] {
+            let Some(fields) = fields else { continue };
+            let confirmed = self.patch_version(&row.id, fields, ts.as_deref(), jwt)?;
+            ts = Some(confirmed.clone());
+            // Only acknowledge values that still match this particular request.
+            self.storage.update_character(&row.id, |current| {
+                let mut c = current.ok_or("Запись удалена")?;
+                if is_sheet {
+                    if doc_merger::is_no_op_patch(Some(&c.raw_json), fields) {
+                        c.has_pending_sheet_patch = false;
+                    }
+                } else if let Some(ref raw) = c.pending_metadata_json {
+                    let mut pending = serde_json::from_str::<serde_json::Map<String, Value>>(raw)
+                        .map_err(|e| e.to_string())?;
+                    let sent = serde_json::from_str::<Value>(fields).map_err(|e| e.to_string())?;
+                    pending.retain(|k, v| sent.get(k) != Some(v));
+                    c.pending_metadata_json =
+                        (!pending.is_empty()).then(|| Value::Object(pending).to_string());
                 }
-            }
+                let base = doc_merger::apply_local_patch(
+                    c.base_server_json.as_deref(),
+                    &row.id,
+                    fields,
+                    &confirmed,
+                )?;
+                c.base_server_json = Some(base.merged_character_json);
+                c.base_updated_at = Some(confirmed.clone());
+                if !c.has_pending_sheet_patch && c.pending_metadata_json.is_none() {
+                    c.raw_json = doc_merger::apply_local_patch(
+                        Some(&c.raw_json),
+                        &row.id,
+                        "{}",
+                        &confirmed,
+                    )?
+                    .merged_character_json;
+                    c.local_updated_at = Some(confirmed);
+                    c.sync_state = SyncState::Synced;
+                } else {
+                    c.sync_state = SyncState::Dirty;
+                }
+                c.conflict_server_json = None;
+                c.conflict_server_updated_at = None;
+                Ok(Some(c))
+            })?;
         }
-        let fresh_json = self
-            .api
-            .get_api(&format!("/character/{}/", entity.id), Some(jwt))
-            .unwrap_or_else(|_| entity.raw_json.clone());
-        let final_updated_at = doc_merger::extract_updated_at(&fresh_json).or(current_updated_at);
-        let mut synced = entity.clone();
-        synced.raw_json = fresh_json.clone();
-        synced.base_server_json = Some(fresh_json);
-        synced.base_updated_at = final_updated_at.clone();
-        synced.local_updated_at = final_updated_at;
-        synced.has_pending_sheet_patch = false;
-        synced.pending_metadata_json = None;
-        synced.sync_state = SyncState::Synced;
-        synced.conflict_server_json = None;
-        synced.conflict_server_updated_at = None;
-        let _ = self.storage.upsert_character(&synced);
         Ok(())
     }
 
@@ -628,8 +750,9 @@ impl SyncEngine {
             let vec_ids: Vec<String> = ids.into_iter().collect();
             for batch in vec_ids.chunks(60) {
                 let joined = batch.join(",");
-                let path =
-                    format!("/spells/list/?ids={joined}&full=true&description=true&edition={edition}");
+                let path = format!(
+                    "/spells/list/?ids={joined}&full=true&description=true&edition={edition}"
+                );
                 if let Ok(raw) = self.api.get_api(&path, Some(jwt)) {
                     collect_spells_from_nested_array(&raw, &edition, &mut spell_entities);
                 }
@@ -666,6 +789,13 @@ impl SyncEngine {
             Err(_) => Ok(()),
         }
     }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn collect_spells_from_flat_array(raw_json: &str, edition: &str, out: &mut Vec<CachedSpellRecord>) {
@@ -727,13 +857,13 @@ fn format_sync_error(err: &ApiClientError) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
 
-    fn spawn_mock_http<F>(handler: F) -> (String, std::thread::JoinHandle<()>)
+    pub(crate) fn spawn_mock_http<F>(handler: F) -> (String, std::thread::JoinHandle<()>)
     where
         F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
     {
@@ -744,22 +874,33 @@ mod tests {
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
-                let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf) else { continue };
-                if n == 0 {
+                let mut r = std::io::BufReader::new(&stream);
+                let mut header = String::new();
+                if r.read_line(&mut header).unwrap_or(0) == 0 {
                     continue;
                 }
-                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-                let first_line = raw.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-                let path = parts.next().unwrap_or("/");
-                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                let mut parts = header.split_whitespace();
+                let method = parts.next().unwrap();
+                let path = parts.next().unwrap();
+                let mut len = 0;
+                for line in r.by_ref().lines().map_while(Result::ok) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse::<usize>().unwrap()
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
                 if path == "/__stop" {
                     let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
                     break;
                 }
-                let (status, resp_body) = handler(method, path, body);
+                let (status, resp_body) = handler(method, path, &String::from_utf8_lossy(&body));
+                if status == 0 {
+                    continue;
+                }
                 let resp = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
@@ -777,23 +918,40 @@ mod tests {
         let su_clone = server_updated.clone();
         let cc_clone = created_called.clone();
 
-        let (base, _srv) = spawn_mock_http(move |method, path, _body| match (method, path) {
+        let copied = Arc::new(Mutex::new(serde_json::json!({"_id":"c2","updatedAt":"t3"})));
+        let copy = copied.clone();
+        let (base, _srv) = spawn_mock_http(move |method, path, body| match (method, path) {
             ("GET", "/auth/user/") => (200, r#"{"_id":"u1","username":"tester"}"#.to_string()),
             ("GET", "/character/list/") => (200, r#"[{"_id":"c1"}]"#.to_string()),
             ("GET", "/character/c1/") => {
                 let ts = su_clone.lock().unwrap().clone();
-                (200, format!(r#"{{"_id":"c1","updatedAt":"{ts}","data":"{{\"name\":{{\"value\":\"Hero\"}}}}","wizard":{{}}}}"#))
+                (
+                    200,
+                    format!(
+                        r#"{{"_id":"c1","updatedAt":"{ts}","data":"{{\"name\":{{\"value\":\"Hero\"}}}}","wizard":{{}}}}"#
+                    ),
+                )
             }
             ("POST", "/character/create/") => {
                 *cc_clone.lock().unwrap() = true;
-                (200, r#"{"_id":"c2","updatedAt":"2026-01-02T12:00:00Z"}"#.to_string())
+                (
+                    200,
+                    r#"{"_id":"c2","updatedAt":"2026-01-02T12:00:00Z"}"#.to_string(),
+                )
             }
             ("PATCH", "/character/c2/") => {
-                (200, r#"{"_id":"c2","updatedAt":"2026-01-02T12:00:05Z"}"#.to_string())
+                let sent: Value = serde_json::from_str(body).unwrap();
+                copy.lock()
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(sent.as_object().unwrap().clone());
+                (
+                    200,
+                    r#"{"_id":"c2","updatedAt":"2026-01-02T12:00:05Z"}"#.to_string(),
+                )
             }
-            ("GET", "/character/c2/") => {
-                (200, r#"{"_id":"c2","updatedAt":"2026-01-02T12:00:05Z","data":"{}"}"#.to_string())
-            }
+            ("GET", "/character/c2/") => (200, copy.lock().unwrap().to_string()),
             _ if path.starts_with("/spells/available/") => (200, "[]".to_string()),
             _ if path.starts_with("/spells/custom/") => (200, "[]".to_string()),
             _ => (200, "{}".to_string()),
@@ -807,11 +965,21 @@ mod tests {
         let engine = SyncEngine::new(storage.clone(), api.clone(), snap);
 
         let r1 = engine.sync_all(false);
-        assert!(matches!(r1, SyncResult::Success { synced_characters: 1, conflicts: 0, .. }));
+        assert!(matches!(
+            r1,
+            SyncResult::Success {
+                synced_characters: 1,
+                conflicts: 0,
+                ..
+            }
+        ));
 
         // Offline local edit
         engine
-            .apply_local_patch("c1", r#"{"data":"{\"name\":{\"value\":\"Offline Hero\"}}"}"#)
+            .apply_local_patch(
+                "c1",
+                r#"{"data":"{\"name\":{\"value\":\"Offline Hero\"}}"}"#,
+            )
             .unwrap();
         assert_eq!(storage.get_dirty_characters().len(), 1);
 
@@ -824,6 +992,11 @@ mod tests {
         let r3 = engine.resolve_conflict("c1", ConflictResolution::KeepBoth);
         assert!(matches!(r3, SyncResult::Success { conflicts: 0, .. }));
         assert!(*created_called.lock().unwrap());
+        assert!(storage
+            .get_character("c2")
+            .unwrap()
+            .raw_json
+            .contains("Offline Hero"));
 
         let _ = ureq::get(&format!("{base}/__stop")).call();
         let _ = std::fs::remove_dir_all(PathBuf::from(tmp));

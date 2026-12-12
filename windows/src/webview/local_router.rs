@@ -1,5 +1,4 @@
 use regex::Regex;
-use serde_json::Value;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -42,6 +41,7 @@ impl BridgeHttpResponse {
 #[derive(Debug, Clone)]
 pub enum RouterSideEffect {
     Authenticated,
+    SignedOut,
     OfflinePdfRequested(String),
     DirtyPatchQueued,
 }
@@ -99,7 +99,7 @@ impl LocalApiRouter {
         let mut effects = Vec::new();
         let jwt_from_header = authorization_header
             .and_then(|h| {
-                if h.len() >= 7 && h[..7].eq_ignore_ascii_case("bearer ") {
+                if h.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("bearer ")) {
                     Some(h[7..].trim())
                 } else {
                     None
@@ -109,18 +109,15 @@ impl LocalApiRouter {
             .map(|s| s.to_string());
 
         let prefs = self.storage.get_prefs();
-        if let Some(ref jwt) = jwt_from_header {
-            if prefs.jwt.as_deref() != Some(jwt.as_str()) {
-                self.storage.set_jwt(Some(jwt));
-                self.storage.set_auth_required(false);
-            }
-        }
-        let active_jwt = jwt_from_header.or(prefs.jwt);
+        let active_jwt = jwt_from_header.or_else(|| prefs.jwt.clone());
 
         let sanitized = raw_url.replace('[', "%5B").replace(']', "%5D");
         let Ok(uri) = Url::parse(&sanitized) else {
             return (BridgeHttpResponse::passthrough(), effects);
         };
+        if uri.origin().ascii_serialization() != "https://api.longstoryshort.app" || !uri.username().is_empty() {
+            return (unauthorized_response(), effects);
+        }
         let path = uri.path().to_string();
         let query = uri.query().map(|q| q.to_string());
         let path_with_query = match query {
@@ -129,6 +126,27 @@ impl LocalApiRouter {
         };
         let is_online = !prefs.force_offline_mode && system_online;
 
+        if path.starts_with("/auth/logout") {
+            if !is_online || self.sync_engine.change_session(prefs.jwt.as_deref(), None).is_err() {
+                return (offline_unavailable("Выход недоступен"), effects);
+            }
+            effects.push(RouterSideEffect::SignedOut);
+            return (BridgeHttpResponse::passthrough(), effects);
+        }
+        let auth = path.trim_end_matches('/') == "/auth/user";
+        if auth {
+            let result = self.handle_auth_user(active_jwt.as_deref(), prefs.jwt.as_deref(), is_online);
+            if active_jwt != self.storage.get_prefs().jwt {
+                return (unauthorized_response(), effects);
+            }
+            return result;
+        }
+        let _session = self.sync_engine.session.read().unwrap();
+        if self.storage.get_prefs().jwt != active_jwt { return (unauthorized_response(), effects); }
+        if active_jwt.is_none() && !path.starts_with("/auth/") && !path.starts_with("/v2/auth/") {
+            return (if is_online { BridgeHttpResponse::passthrough() } else { unauthorized_response() }, effects);
+        }
+
         if path.starts_with("/auth/login")
             || path.starts_with("/v2/auth/login")
             || path.starts_with("/auth/register")
@@ -136,7 +154,6 @@ impl LocalApiRouter {
             || path.starts_with("/auth/verify-email")
             || path.starts_with("/auth/email")
             || path.starts_with("/auth/bind")
-            || path.starts_with("/auth/logout")
             || path.starts_with("/files/avatar")
         {
             return (
@@ -156,10 +173,6 @@ impl LocalApiRouter {
                 effects.push(RouterSideEffect::OfflinePdfRequested(caps[1].to_string()));
                 (BridgeHttpResponse::ok(String::new()), effects)
             };
-        }
-
-        if path == "/auth/user/" || path == "/auth/user" {
-            return self.handle_auth_user(active_jwt.as_deref(), is_online);
         }
 
         if path == "/character/list/" || path == "/character/list" {
@@ -290,15 +303,26 @@ impl LocalApiRouter {
     }
 
     fn handle_auth_user(
-        &self,
-        active_jwt: Option<&str>,
-        is_online: bool,
+        &self, active_jwt: Option<&str>, expected: Option<&str>, is_online: bool,
     ) -> (BridgeHttpResponse, Vec<RouterSideEffect>) {
         let mut effects = Vec::new();
+        if active_jwt != expected {
+            if let Some(jwt) = active_jwt.filter(|_| is_online) {
+                if let Ok(profile) = self.api.get_api("/auth/user/", Some(jwt)) {
+                    if self.sync_engine.change_session(expected, Some((jwt, &profile))).is_ok() {
+                        effects.push(RouterSideEffect::Authenticated);
+                        return (BridgeHttpResponse::ok(profile), effects);
+                    }
+                }
+            }
+            return (unauthorized_response(), effects);
+        }
+        if expected.is_none() { return (unauthorized_response(), effects); }
         let cached_user = self.storage.get_kv("/auth/user/");
         let has_dirty = !self.storage.get_dirty_characters().is_empty()
             || !self.storage.get_conflict_characters().is_empty();
 
+        if expected != self.storage.get_prefs().jwt.as_deref() { return (unauthorized_response(), effects); }
         if !is_online {
             return (
                 match cached_user {
@@ -309,13 +333,7 @@ impl LocalApiRouter {
             );
         }
 
-        let Some(jwt) = active_jwt.filter(|s| !s.trim().is_empty()) else {
-            if let Some(u) = cached_user.filter(|_| has_dirty) {
-                self.storage.set_auth_required(true);
-                return (BridgeHttpResponse::ok(u), effects);
-            }
-            return (unauthorized_response(), effects);
-        };
+        let Some(jwt) = active_jwt else {return (unauthorized_response(), effects);};
 
         let res = if cached_user.is_some() {
             self.api.get_api_fast("/auth/user/", Some(jwt))
@@ -325,14 +343,10 @@ impl LocalApiRouter {
 
         match res {
             Ok(live) => {
-                self.storage.upsert_kv("/auth/user/", &live);
-                let user_id = serde_json::from_str::<Value>(&live)
-                    .ok()
-                    .and_then(|v| v.get("_id").and_then(|s| s.as_str()).map(str::to_string));
-                if user_id.is_some_and(|s| !s.trim().is_empty()) {
-                    self.storage.set_auth_required(false);
-                    effects.push(RouterSideEffect::Authenticated);
+                if self.sync_engine.change_session(expected, Some((jwt, &live))).is_err() {
+                    return (unauthorized_response(), effects);
                 }
+                effects.push(RouterSideEffect::Authenticated);
                 (BridgeHttpResponse::ok(live), effects)
             }
             Err(ApiClientError::Http { status: 401, body }) => {
@@ -471,8 +485,10 @@ impl LocalApiRouter {
 
         match res {
             Ok(live) => {
-                self.sync_engine.record_live_server_character(char_id, &live);
-                BridgeHttpResponse::ok(live)
+                match self.sync_engine.record_if_unchanged(char_id, &live, existing, None) {
+                    Ok(raw) => BridgeHttpResponse::ok(raw),
+                    Err(_) => offline_unavailable("Не удалось сохранить персонажа"),
+                }
             }
             Err(ApiClientError::Http { status: 401, body }) => {
                 if let Some(ex) = existing {
@@ -509,16 +525,18 @@ impl LocalApiRouter {
         active_jwt: Option<&str>,
         is_online: bool,
     ) -> (BridgeHttpResponse, bool) {
-        let synthetic_resp = self
-            .sync_engine
-            .apply_local_patch(char_id, body)
-            .unwrap_or_else(|_| format!(r#"{{"_id":"{char_id}"}}"#));
+        let Ok(synthetic_resp) = self.sync_engine.apply_local_patch(char_id, body) else {
+            return (BridgeHttpResponse {
+                status: 500, status_text: "Save failed".into(),
+                ..BridgeHttpResponse::ok(r#"{"message":"Не удалось сохранить правку"}"#.into())
+            }, false);
+        };
 
         if is_online {
             if let Some(jwt) = active_jwt.filter(|s| !s.trim().is_empty()) {
                 if let Some(live_resp) =
                     self.sync_engine
-                        .try_immediate_live_patch(char_id, body, Some(jwt))
+                        .try_immediate_live_patch(char_id, Some(jwt))
                 {
                     return (BridgeHttpResponse::ok(live_resp), false);
                 }

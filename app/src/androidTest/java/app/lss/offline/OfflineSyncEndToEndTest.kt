@@ -46,6 +46,8 @@ class OfflineSyncEndToEndTest {
 
     private var serverCharUpdatedAt = "2026-12-01T10:00:00.000Z"
     private var serverCharData = """{"name":{"value":"Ольф"},"vitality":{"hp-current":{"value":65}}}"""
+    private val copy = mutableMapOf<String, kotlinx.serialization.json.JsonElement>()
+
     private var lastServerPatchBody: String? = null
     private var serverForceConflict = false
 
@@ -114,10 +116,16 @@ class OfflineSyncEndToEndTest {
                     }
                     path == "/character/create/" && request.method == "POST" ->
                         jsonResp("""{"_id":"c_copy","updatedAt":"2026-12-01T21:05:00.000Z","data":"{}"}""")
-                    path == "/character/c_copy/" && request.method == "PATCH" ->
+                    path == "/character/c_copy/" && request.method == "PATCH" -> {
+                        val fields = json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        copy.putAll(fields.filterKeys { it != "clientUpdatedAt" })
                         jsonResp("""{"_id":"c_copy","updatedAt":"2026-12-01T21:06:00.000Z"}""")
-                    path == "/character/c_copy/" && request.method == "GET" ->
-                        jsonResp("""{"_id":"c_copy","updatedAt":"2026-12-01T21:06:00.000Z","data":"{}"}""")
+                    }
+                    path == "/character/c_copy/" && request.method == "GET" -> {
+                        copy["_id"] = kotlinx.serialization.json.JsonPrimitive("c_copy")
+                        copy["updatedAt"] = kotlinx.serialization.json.JsonPrimitive("2026-12-01T21:06:00.000Z")
+                        jsonResp(kotlinx.serialization.json.JsonObject(copy).toString())
+                    }
                     path == "/spells/available/" ->
                         jsonResp("""[[],[],[],[{"_id":"sp1","slug":"fireball","name":"Огненный шар","level":3,"classes":["wizard"]}],[],[],[],[],[],[]]""")
                     path == "/spells/list/" -> {
@@ -224,6 +232,8 @@ class OfflineSyncEndToEndTest {
 
         val resolved = syncEngine.resolveConflict("c1", ConflictResolution.KEEP_BOTH)
         assertTrue(resolved is SyncResult.Success)
+        assertTrue(db.characterDao().getById("c_copy")!!.rawJson.contains("Ольф Телефон"))
+        assertTrue(copy.containsKey("spells"))
         assertEquals(SyncState.SYNCED, db.characterDao().getById("c1")?.syncState)
     }
 

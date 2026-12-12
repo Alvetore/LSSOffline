@@ -129,7 +129,7 @@ pub fn build_document_start_js(is_initially_offline: bool) -> String {
       ? input
       : (input && input.url) ? input.url : String(input);
 
-    if (!rawUrl.startsWith('https://api.longstoryshort.app')) {{
+    if (new URL(rawUrl, location.href).origin !== 'https://api.longstoryshort.app') {{
       return origFetch(input, init);
     }}
 

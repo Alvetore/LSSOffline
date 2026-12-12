@@ -20,6 +20,12 @@ pub enum ApiClientError {
     Transport(String),
 }
 
+impl From<String> for ApiClientError {
+    fn from(message: String) -> Self {
+        Self::Transport(message)
+    }
+}
+
 impl fmt::Display for ApiClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -252,7 +258,7 @@ impl LssApiClient {
             .with_config()
             .limit(30 * 1024 * 1024)
             .read_to_string()
-            .unwrap_or_default();
+            .map_err(|e| ApiClientError::Transport(e.to_string()))?;
         if status >= 400 {
             return Err(ApiClientError::Http {
                 status,
@@ -336,7 +342,7 @@ impl LssApiClient {
         body_json: Option<&str>,
         jwt: Option<&str>,
     ) -> Result<String, ApiClientError> {
-        execute_with_retry(|| {
+        let request = || {
             let auth_header = jwt
                 .filter(|s| !s.trim().is_empty())
                 .map(|t| format!("Bearer {t}"));
@@ -395,14 +401,16 @@ impl LssApiClient {
                 .read_to_string()
                 .map_err(|e| ApiClientError::Transport(e.to_string()))?;
 
-            if status >= 400 {
+            if !(200..300).contains(&status) {
                 return Err(ApiClientError::Http {
                     status,
                     body: text.chars().take(500).collect(),
                 });
             }
             Ok(text)
-        })
+        };
+        // A lost response to a mutation must not replay it.
+        if method == "GET" { execute_with_retry(request) } else { request() }
     }
 }
 

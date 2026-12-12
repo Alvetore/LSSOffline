@@ -1,6 +1,10 @@
 package app.lss.offline.data.sync
 
 import android.util.Log
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.serialization.json.JsonPrimitive
 import app.lss.offline.BuildConfig
 import app.lss.offline.core.CharacterDocumentMerger
 import app.lss.offline.core.PatchKind
@@ -49,113 +53,129 @@ class SyncEngine(
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
-    suspend fun applyLocalPatch(charId: String, patchBodyJson: String): String =
-        withContext(Dispatchers.IO) {
+    // Only the active account lives in the observable tables. Internal keys never
+    // start with '/', so the API cache cannot serve a parked character.
+    private suspend fun selectAccount(profile: String?, token: String?) {
+        val next = profile?.let { requireNotNull(CharacterDocumentMerger.extractId(it)) }
+        val cache = db.kvCacheDao()
+        val dao = db.characterDao()
+        val previous = cache.get("/auth/user/")?.rawJson?.let(CharacterDocumentMerger::extractId)
+        if (previous != next || token == null) {
+            // Legacy databases may have characters but no profile yet. Adopt them only
+            // when authenticating with the credential that was already stored.
+            if (previous != null || token == null || prefs.jwt != token) {
+                val prefix = previous?.let { "parked:" + it.length + ":" + it + ":" }
+                    ?: "unassigned:" + java.util.UUID.randomUUID() + ":"
+                for (row in dao.getAll()) {
+                    cacheKv(prefix + row.id, json.encodeToString(CharacterEntity.serializer(), row))
+                }
+                dao.clearAll()
+            }
+            db.spellDao().deleteAll()
+            cache.clearApiCache()
+            if (next != null) {
+                val prefix = "parked:" + next.length + ":" + next + ":"
+                for (key in cache.getAllKeys().filter { it.startsWith(prefix) }) {
+                    val raw = checkNotNull(cache.get(key)).rawJson
+                    dao.upsert(json.decodeFromString(CharacterEntity.serializer(), raw))
+                    cache.delete(key)
+                }
+            }
+            prefs.lastFullSyncAtMs = 0
+        }
+        if (profile != null) cacheKv("/auth/user/", profile)
+    }
+
+    suspend fun changeSession(expected: String?, token: String?, profile: String?) = syncMutex.withLock {
+        withContext(NonCancellable + Dispatchers.IO) {
+            check(prefs.jwt == expected || (token != null && prefs.jwt == token)) { "Сессия изменена" }
+            db.withTransaction {
+                selectAccount(profile, token)
+                // Clear the old credential before publishing a different account.
+                if (prefs.jwt != token) prefs.clearAuth()
+            }
+            prefs.jwt = token
+            prefs.authRequired = token == null
+        }
+    }
+
+    suspend fun applyLocalPatch(charId: String, patchBodyJson: String, session: String? = prefs.jwt): String =
+        db.withTransaction {
+            check(session != null && session == prefs.jwt) { "Сессия изменена" }
             val dao = db.characterDao()
             val existing = dao.getById(charId)
-            if (existing != null &&
-                existing.syncState == SyncState.SYNCED &&
+            if (existing != null && existing.syncState == SyncState.SYNCED &&
                 CharacterDocumentMerger.isNoOpPatch(existing.rawJson, patchBodyJson)
-            ) {
-                val updatedAt = existing.baseUpdatedAt ?: Instant.now().toString()
-                return@withContext """{"_id":"$charId","updatedAt":"$updatedAt"}"""
-            }
-            val nowIso = Instant.now().toString()
-            val merged = CharacterDocumentMerger.applyLocalPatch(
-                existingCharJson = existing?.rawJson,
-                charId = charId,
-                patchBodyJson = patchBodyJson,
-                nowIso = nowIso
-            )
+            ) return@withTransaction receipt(existing)
+            val now = Instant.now().toString()
+            val merged = CharacterDocumentMerger.applyLocalPatch(existing?.rawJson, charId, patchBodyJson, now)
+            val metadata = if (merged.metadataKeys.isNotEmpty()) {
+                CharacterDocumentMerger.mergePendingMetadata(existing?.pendingMetadataJson, merged.metadataKeys)
+            } else existing?.pendingMetadataJson
 
-            val updatedMeta = if (merged.patchKind == PatchKind.METADATA) {
-                CharacterDocumentMerger.mergePendingMetadata(
-                    existingMetadataJson = existing?.pendingMetadataJson,
-                    newKeys = merged.metadataKeys
-                )
-            } else {
-                existing?.pendingMetadataJson
-            }
-
-            val newEntity = CharacterEntity(
-                id = charId,
-                rawJson = merged.mergedCharacterJson,
+            dao.upsert(CharacterEntity(
+                id = charId, rawJson = merged.mergedCharacterJson,
                 baseServerJson = existing?.baseServerJson ?: existing?.rawJson,
-                baseUpdatedAt = existing?.baseUpdatedAt
-                    ?: CharacterDocumentMerger.extractUpdatedAt(existing?.rawJson.orEmpty()),
-                localUpdatedAt = nowIso,
-                hasPendingSheetPatch = (existing?.hasPendingSheetPatch == true) ||
-                    merged.patchKind == PatchKind.SHEET,
-                pendingMetadataJson = updatedMeta,
-                syncState = if (existing?.syncState == SyncState.CONFLICT) {
-                    SyncState.CONFLICT
-                } else {
-                    SyncState.DIRTY
-                },
+                baseUpdatedAt = existing?.baseUpdatedAt,
+                localUpdatedAt = now,
+                hasPendingSheetPatch = existing?.hasPendingSheetPatch == true || merged.patchKind == PatchKind.SHEET,
+                pendingMetadataJson = metadata,
+                syncState = if (existing?.syncState == SyncState.CONFLICT) SyncState.CONFLICT else SyncState.DIRTY,
                 conflictServerJson = existing?.conflictServerJson,
                 conflictServerUpdatedAt = existing?.conflictServerUpdatedAt,
                 sortOrder = existing?.sortOrder ?: 0
-            )
-            dao.upsert(newEntity)
+            ))
             merged.syntheticResponseJson
         }
 
-    suspend fun recordLiveServerCharacter(charId: String, rawCharJson: String) =
-        withContext(Dispatchers.IO) {
-            val dao = db.characterDao()
-            val existing = dao.getById(charId)
-            if (existing != null && existing.syncState != SyncState.SYNCED) {
-                return@withContext
-            }
-            val updatedAt = CharacterDocumentMerger.extractUpdatedAt(rawCharJson)
-            dao.upsert(
-                CharacterEntity(
-                    id = charId,
-                    rawJson = rawCharJson,
-                    baseServerJson = rawCharJson,
-                    baseUpdatedAt = updatedAt,
-                    localUpdatedAt = updatedAt,
-                    hasPendingSheetPatch = false,
-                    pendingMetadataJson = null,
-                    syncState = SyncState.SYNCED,
-                    sortOrder = existing?.sortOrder ?: 0
-                )
-            )
-        }
+    private fun receipt(row: CharacterEntity) = kotlinx.serialization.json.buildJsonObject {
+        put("_id", JsonPrimitive(row.id))
+        put("updatedAt", JsonPrimitive(row.baseUpdatedAt ?: row.localUpdatedAt))
+    }.toString()
 
-    suspend fun tryImmediateLivePatch(charId: String, patchBodyJson: String, jwt: String?): String? {
-        if (jwt.isNullOrBlank() || prefs.forceOfflineMode) return null
-        val existing = db.characterDao().getById(charId)
-        if (existing?.syncState == SyncState.CONFLICT) return null
-        return runCatching {
-            val serverResp = api.patchApi("/character/$charId/", patchBodyJson, jwt)
-            val newUpdatedAt = CharacterDocumentMerger.extractUpdatedAt(serverResp)
-            if (newUpdatedAt != null) {
-                val updated = db.characterDao().getById(charId)
-                if (updated != null) {
-                    db.characterDao().upsert(
-                        updated.copy(
-                            baseUpdatedAt = newUpdatedAt,
-                            baseServerJson = updated.rawJson,
-                            hasPendingSheetPatch = false,
-                            pendingMetadataJson = null,
-                            syncState = SyncState.SYNCED
-                        )
-                    )
-                }
-            }
-            serverResp
-        }.onFailure { err ->
-            if (err is ApiHttpException && err.statusCode == 401) {
-                prefs.authRequired = true
-            }
-        }.getOrNull()
+    private fun synced(id: String, raw: String, order: Int): CharacterEntity {
+        require(CharacterDocumentMerger.extractId(raw) == id) { "Неверный ID персонажа" }
+        val ts = CharacterDocumentMerger.extractUpdatedAt(raw)
+        return CharacterEntity(id, raw, raw, ts, ts, sortOrder = order)
+    }
+
+    suspend fun recordLiveServerCharacter(
+        charId: String, rawCharJson: String, session: String? = prefs.jwt,
+        order: Int? = null, expected: CharacterEntity? = null
+    ): String = db.withTransaction {
+        check(session == prefs.jwt)
+        val dao = db.characterDao()
+        val current = dao.getById(charId)
+        if (current != expected || (current != null && current.syncState != SyncState.SYNCED)) {
+            return@withTransaction checkNotNull(current).rawJson
+        }
+        dao.upsert(synced(charId, rawCharJson, order ?: current?.sortOrder ?: 0))
+        rawCharJson
+    }
+
+    suspend fun tryImmediateLivePatch(charId: String, jwt: String?): String? {
+        // Always drain the persisted edit, including older unsent fields.
+        if (jwt.isNullOrBlank() || !syncMutex.tryLock()) return null
+        try {
+            if (prefs.forceOfflineMode || prefs.jwt != jwt) return null
+            val row = db.characterDao().getById(charId) ?: return null
+            if (row.syncState == SyncState.DIRTY) flushOne(row, jwt)
+            return db.characterDao().getById(charId)?.takeIf { it.syncState == SyncState.SYNCED }?.let(::receipt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is ApiHttpException && e.statusCode == 401) prefs.authRequired = true
+            return null
+        } finally {
+            syncMutex.unlock()
+        }
     }
 
     suspend fun syncAll(includeSnapshot: Boolean = true): SyncResult = syncMutex.withLock {
         _isSyncing.value = true
         return@withLock try {
             withContext(Dispatchers.IO) {
+                requireOnline()
                 prefs.lastSyncError = null
                 if (BuildConfig.DEBUG) Log.i("LssSync", "syncAll started (includeSnapshot=$includeSnapshot)")
                 val jwt = prefs.jwt ?: run {
@@ -175,7 +195,7 @@ class SyncEngine(
                     throw e
                 }
                 prefs.authRequired = false
-                cacheKv("/auth/user/", userJson)
+                db.withTransaction { selectAccount(userJson, jwt) }
                 if (BuildConfig.DEBUG) Log.i("LssSync", "Authenticated user cached")
 
                 // 2. Flush any dirty offline character edits safely
@@ -192,36 +212,20 @@ class SyncEngine(
                 val listJson = api.getApi("/character/list/", jwt)
                 val listArr = json.parseToJsonElement(listJson).jsonArray
                 if (BuildConfig.DEBUG) Log.i("LssSync", "Fetched character list: count=${listArr.size}")
-                val serverIds = mutableListOf<String>()
+                val serverIds = listArr.map {
+                    val id = (it as? JsonObject)?.get("_id") as? JsonPrimitive
+                    require(id != null && id.isString && validId(id.content)) { "Некорректный список персонажей" }
+                    id.content
+                }
+                require(serverIds.distinct().size == serverIds.size) { "Повтор ID в списке персонажей" }
                 val charDao = db.characterDao()
-
-                listArr.forEachIndexed { index, element ->
-                    val id = (element as? JsonObject)?.get("_id")?.jsonPrimitive?.content ?: return@forEachIndexed
-                    serverIds.add(id)
+                serverIds.forEachIndexed { index, id ->
+                    val before = charDao.getById(id)
+                    if (before != null && before.syncState != SyncState.SYNCED) return@forEachIndexed
                     val fullJson = api.getApi("/character/$id/", jwt)
+                    recordLiveServerCharacter(id, fullJson, jwt, index, before)
                     fetchAndCacheKv("/character/$id/permissions/", jwt, required = false)
                     fetchAndCacheKv("/vortex/character/$id/groups", jwt, required = false)
-                    // NOTE: /character-api/v1/sheets/$id/events is a long-lived SSE stream; never buffer it during sync
-
-                    val existing = charDao.getById(id)
-                    if (existing != null && existing.syncState != SyncState.SYNCED) {
-                        charDao.upsert(existing.copy(sortOrder = index))
-                    } else {
-                        val updatedAt = CharacterDocumentMerger.extractUpdatedAt(fullJson)
-                        charDao.upsert(
-                            CharacterEntity(
-                                id = id,
-                                rawJson = fullJson,
-                                baseServerJson = fullJson,
-                                baseUpdatedAt = updatedAt,
-                                localUpdatedAt = updatedAt,
-                                hasPendingSheetPatch = false,
-                                pendingMetadataJson = null,
-                                syncState = SyncState.SYNCED,
-                                sortOrder = index
-                            )
-                        )
-                    }
                 }
 
                 if (serverIds.isEmpty()) {
@@ -281,6 +285,7 @@ class SyncEngine(
                     prefs.authRequired = true
                     return@withContext SyncResult.AuthRequired
                 }
+                requireOnline()
                 flushDirtyInternal(jwt)
                 prefs.lastSyncError = null
                 SyncResult.Success(
@@ -314,61 +319,35 @@ class SyncEngine(
                     val dao = db.characterDao()
                     val entity = dao.getById(charId) ?: return@withContext SyncResult.Error("Персонаж не найден")
 
-                    when (resolution) {
-                        ConflictResolution.USE_SERVER -> {
-                            val serverJson = entity.conflictServerJson
-                                ?: api.getApi("/character/$charId/", jwt)
-                            val updatedAt = CharacterDocumentMerger.extractUpdatedAt(serverJson)
-                            dao.upsert(
-                                entity.copy(
-                                    rawJson = serverJson,
-                                    baseServerJson = serverJson,
-                                    baseUpdatedAt = updatedAt,
-                                    localUpdatedAt = updatedAt,
-                                    hasPendingSheetPatch = false,
-                                    pendingMetadataJson = null,
-                                    syncState = SyncState.SYNCED,
-                                    conflictServerJson = null,
-                                    conflictServerUpdatedAt = null
-                                )
-                            )
+                    requireOnline()
+                    require(entity.syncState == SyncState.CONFLICT) { "Конфликт уже разрешён" }
+                    val owner = db.kvCacheDao().get("/auth/user/")?.rawJson?.let(CharacterDocumentMerger::extractId)
+                    val copyKey = "copy:" + owner?.length + ":" + owner + ":" + charId
+                    if (resolution == ConflictResolution.USE_LOCAL) {
+                        val server = api.getApi("/character/$charId/", jwt)
+                        pushCharacterPatches(entity, CharacterDocumentMerger.extractUpdatedAt(server), jwt)
+                        db.kvCacheDao().delete(copyKey)
+                    } else {
+                        val copy = if (resolution == ConflictResolution.KEEP_BOTH) {
+                            createCopy(entity, jwt, copyKey)
+                        } else null
+                        requireOnline()
+                        val server = try {
+                            api.getApi("/character/$charId/", jwt)
+                        } catch (e: ApiHttpException) {
+                            if (e.statusCode == 404 && copy != null) null else throw e
                         }
-
-                        ConflictResolution.USE_LOCAL -> {
-                            val serverUpdatedAt = entity.conflictServerUpdatedAt
-                                ?: CharacterDocumentMerger.extractUpdatedAt(api.getApi("/character/$charId/", jwt))
-                            pushCharacterPatches(entity, serverUpdatedAt, jwt)
-                        }
-
-                        ConflictResolution.KEEP_BOTH -> {
-                            // 1. Create a new character on LSS for the offline changes
-                            val createdJson = api.postApi("/character/create/", "{}", jwt)
-                            val newId = CharacterDocumentMerger.extractId(createdJson)
-                                ?: error("Server did not return _id for /character/create/")
-                            val createdUpdatedAt = CharacterDocumentMerger.extractUpdatedAt(createdJson)
-                            val copyEntity = entity.copy(
-                                id = newId,
-                                baseUpdatedAt = createdUpdatedAt
-                            )
-                            pushCharacterPatches(copyEntity, createdUpdatedAt, jwt)
-
-                            // 2. Restore original character from server
-                            val serverJson = entity.conflictServerJson
-                                ?: api.getApi("/character/$charId/", jwt)
-                            val updatedAt = CharacterDocumentMerger.extractUpdatedAt(serverJson)
-                            dao.upsert(
-                                entity.copy(
-                                    rawJson = serverJson,
-                                    baseServerJson = serverJson,
-                                    baseUpdatedAt = updatedAt,
-                                    localUpdatedAt = updatedAt,
-                                    hasPendingSheetPatch = false,
-                                    pendingMetadataJson = null,
-                                    syncState = SyncState.SYNCED,
-                                    conflictServerJson = null,
-                                    conflictServerUpdatedAt = null
-                                )
-                            )
+                        db.withTransaction {
+                            check(dao.getById(charId) == entity) { "Лист изменился, повторите разрешение конфликта" }
+                            if (copy != null) {
+                                check(dao.getById(copy.id)?.syncState in setOf(null, SyncState.SYNCED)) {
+                                    "Копия уже изменена на устройстве"
+                                }
+                                dao.upsert(copy)
+                            }
+                            if (server != null) dao.upsert(synced(charId, server, entity.sortOrder))
+                            else dao.deleteById(charId)
+                            db.kvCacheDao().delete(copyKey)
                         }
                     }
 
@@ -387,81 +366,132 @@ class SyncEngine(
             }
         }
 
-    private suspend fun flushDirtyInternal(jwt: String) {
-        val dao = db.characterDao()
-        val dirtyList = dao.getDirty()
-        for (entity in dirtyList) {
-            val serverJson = api.getApi("/character/${entity.id}/", jwt)
-            val serverUpdatedAt = CharacterDocumentMerger.extractUpdatedAt(serverJson)
+    private fun validId(id: String) = id.isNotEmpty() && id.all { it.isLetterOrDigit() || it == '-' || it == '_' }
 
-            if (!entity.baseUpdatedAt.isNullOrBlank() &&
-                !serverUpdatedAt.isNullOrBlank() &&
-                serverUpdatedAt != entity.baseUpdatedAt
-            ) {
-                dao.upsert(
-                    entity.copy(
-                        syncState = SyncState.CONFLICT,
-                        conflictServerJson = serverJson,
-                        conflictServerUpdatedAt = serverUpdatedAt
-                    )
-                )
-                continue
-            }
+    private fun requireOnline() {
+        check(!prefs.forceOfflineMode) { "Отключите автономный режим для синхронизации" }
+    }
 
+    private suspend fun createCopy(entity: CharacterEntity, jwt: String, key: String): CharacterEntity {
+        val sheet = CharacterDocumentMerger.buildSheetPatchBody(entity.rawJson, null)
+        require("data" in json.parseToJsonElement(sheet).jsonObject) { "Нет данных для копирования" }
+        val metadata = CharacterDocumentMerger.copyMetadata(entity.rawJson, entity.pendingMetadataJson)
+        val remembered = db.kvCacheDao().get(key)?.rawJson
+        val created = if (remembered == null) {
             try {
-                pushCharacterPatches(entity, serverUpdatedAt ?: entity.baseUpdatedAt, jwt)
-            } catch (e: ApiHttpException) {
-                if (e.statusCode in setOf(409, 412)) {
-                    val latestServer = runCatching { api.getApi("/character/${entity.id}/", jwt) }.getOrNull()
-                    dao.upsert(
-                        entity.copy(
-                            syncState = SyncState.CONFLICT,
-                            conflictServerJson = latestServer,
-                            conflictServerUpdatedAt = latestServer?.let { CharacterDocumentMerger.extractUpdatedAt(it) }
-                        )
-                    )
-                } else {
-                    throw e
-                }
+                api.postApi("/character/create/", "{}", jwt)
+            } catch (e: java.io.IOException) {
+                if (e is ApiHttpException) throw e
+                error("Ответ на создание копии потерян. Перед повтором проверьте список LSS")
             }
+        } else api.getApi("/character/$remembered/", jwt)
+        val id = CharacterDocumentMerger.extractId(created)
+        require(id != null && validId(id) && id != entity.id && (remembered == null || remembered == id)) {
+            "Не удалось подтвердить ID копии"
+        }
+        if (remembered == null) cacheKv(key, id)
+        var ts = CharacterDocumentMerger.extractUpdatedAt(created)
+        for (fields in listOfNotNull(sheet, metadata)) {
+            requireOnline()
+            val body = CharacterDocumentMerger.buildMetadataPatchBody(fields, ts)
+            ts = patchVersion(id, body, jwt)
+        }
+        requireOnline()
+        val actual = api.getApi("/character/$id/", jwt)
+        check(CharacterDocumentMerger.isNoOpPatch(actual, sheet) &&
+            (metadata == null || CharacterDocumentMerger.isNoOpPatch(actual, metadata))) {
+            "Копия не совпадает с локальной версией. Конфликт сохранён"
+        }
+        return synced(id, actual, entity.sortOrder)
+    }
+
+    private suspend fun flushDirtyInternal(jwt: String) {
+        for (entity in db.characterDao().getDirty()) flushOne(entity, jwt)
+    }
+
+    private suspend fun flushOne(entity: CharacterEntity, jwt: String) {
+        requireOnline()
+        val path = "/character/" + entity.id + "/"
+        val server = try {
+            val raw = api.getApi(path, jwt)
+            require(CharacterDocumentMerger.extractId(raw) == entity.id) { "Некорректный ответ LSS" }
+            val ts = CharacterDocumentMerger.extractUpdatedAt(raw)
+            if (entity.baseUpdatedAt == null || entity.baseUpdatedAt == ts) {
+                pushCharacterPatches(entity, ts, jwt)
+                return
+            }
+            raw
+        } catch (e: ApiHttpException) {
+            when (e.statusCode) {
+                404 -> null
+                409, 412 -> runCatching { api.getApi(path, jwt) }.getOrNull()
+                else -> throw e
+            }
+        }
+        db.withTransaction {
+            val dao = db.characterDao()
+            val current = dao.getById(entity.id) ?: return@withTransaction
+            dao.upsert(current.copy(
+                syncState = SyncState.CONFLICT, conflictServerJson = server,
+                conflictServerUpdatedAt = server?.let(CharacterDocumentMerger::extractUpdatedAt)
+            ))
         }
     }
 
-    private suspend fun pushCharacterPatches(
-        entity: CharacterEntity,
-        initialServerUpdatedAt: String?,
-        jwt: String
-    ) {
-        var currentUpdatedAt = initialServerUpdatedAt
-        if (entity.hasPendingSheetPatch) {
-            val sheetBody = CharacterDocumentMerger.buildSheetPatchBody(entity.rawJson, currentUpdatedAt)
-            val resp = api.patchApi("/character/${entity.id}/", sheetBody, jwt)
-            currentUpdatedAt = CharacterDocumentMerger.extractUpdatedAt(resp) ?: currentUpdatedAt
+    private suspend fun patchVersion(id: String, body: String, jwt: String): String {
+        requireOnline()
+        val path = "/character/$id/"
+        val response = api.patchApi(path, body, jwt)
+        require(CharacterDocumentMerger.extractId(response)?.let { it == id } != false) {
+            "Сервер подтвердил другой лист"
         }
-        if (!entity.pendingMetadataJson.isNullOrBlank()) {
-            val metaBody = CharacterDocumentMerger.buildMetadataPatchBody(
-                entity.pendingMetadataJson,
-                currentUpdatedAt
-            )
-            val resp = api.patchApi("/character/${entity.id}/", metaBody, jwt)
-            currentUpdatedAt = CharacterDocumentMerger.extractUpdatedAt(resp) ?: currentUpdatedAt
+        CharacterDocumentMerger.extractUpdatedAt(response)?.let { return it }
+        requireOnline()
+        val server = api.getApi(path, jwt)
+        check(CharacterDocumentMerger.extractId(server) == id && CharacterDocumentMerger.isNoOpPatch(server, body)) { "Сервер не подтвердил правку" }
+        return checkNotNull(CharacterDocumentMerger.extractUpdatedAt(server))
+    }
+
+    private suspend fun pushCharacterPatches(entity: CharacterEntity, initial: String?, jwt: String) {
+        var ts = initial
+        val sheet = if (entity.hasPendingSheetPatch) {
+            CharacterDocumentMerger.buildSheetPatchBody(entity.rawJson, null)
+        } else null
+        val parts = listOfNotNull(sheet, entity.pendingMetadataJson)
+        for ((index, fields) in parts.withIndex()) {
+            val body = CharacterDocumentMerger.buildMetadataPatchBody(fields, ts)
+            val confirmed = patchVersion(entity.id, body, jwt)
+            ts = confirmed
+            // Commit each successful part separately, even if the next request fails.
+            withContext(NonCancellable) {
+                db.withTransaction {
+                    val dao = db.characterDao()
+                    val current = checkNotNull(dao.getById(entity.id))
+                    val sent = json.parseToJsonElement(fields).jsonObject
+                    val isSheet = index == 0 && sheet != null
+                    val pendingSheet = current.hasPendingSheetPatch &&
+                        !(isSheet && CharacterDocumentMerger.isNoOpPatch(current.rawJson, fields))
+                    val pendingMeta = current.pendingMetadataJson?.let { raw ->
+                        json.parseToJsonElement(raw).jsonObject.filter { (k, v) -> isSheet || sent[k] != v }
+                            .takeIf { it.isNotEmpty() }?.let { JsonObject(it).toString() }
+                    }
+                    val pending = pendingSheet || pendingMeta != null
+                    val base = CharacterDocumentMerger.applyLocalPatch(
+                        current.baseServerJson, current.id, fields, confirmed
+                    ).mergedCharacterJson
+                    val local = if (pending) current.rawJson else CharacterDocumentMerger.applyLocalPatch(
+                        current.rawJson, current.id, "{}", confirmed
+                    ).mergedCharacterJson
+                    dao.upsert(current.copy(
+                        rawJson = local, baseServerJson = base, baseUpdatedAt = confirmed,
+                        localUpdatedAt = if (pending) current.localUpdatedAt else confirmed,
+                        hasPendingSheetPatch = pendingSheet, pendingMetadataJson = pendingMeta,
+                        syncState = if (pending) SyncState.DIRTY else SyncState.SYNCED,
+                        conflictServerJson = null, conflictServerUpdatedAt = null
+                    ))
+                }
+            }
         }
-        val freshJson = runCatching { api.getApi("/character/${entity.id}/", jwt) }.getOrNull()
-            ?: entity.rawJson
-        val finalUpdatedAt = CharacterDocumentMerger.extractUpdatedAt(freshJson) ?: currentUpdatedAt
-        db.characterDao().upsert(
-            entity.copy(
-                rawJson = freshJson,
-                baseServerJson = freshJson,
-                baseUpdatedAt = finalUpdatedAt,
-                localUpdatedAt = finalUpdatedAt,
-                hasPendingSheetPatch = false,
-                pendingMetadataJson = null,
-                syncState = SyncState.SYNCED,
-                conflictServerJson = null,
-                conflictServerUpdatedAt = null
-            )
-        )
     }
 
     private suspend fun prefetchSpellsAndAvatars(jwt: String, userJson: String) {

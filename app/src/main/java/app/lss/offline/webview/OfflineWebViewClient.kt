@@ -218,7 +218,7 @@ class OfflineWebViewClient(
     }
 
     private fun extractCookieJwt(url: String) {
-        if (!url.startsWith("https://longstoryshort.app")) return
+        if (!url.startsWith("https://longstoryshort.app/")) return
         val rawCookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull() ?: return
         val jwtCookie = rawCookies.split(';')
             .map { it.trim() }

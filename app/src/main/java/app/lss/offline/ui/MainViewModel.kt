@@ -123,18 +123,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onJwtCapturedFromCookies(jwt: String) {
-        val prev = app.preferences.jwt
-        if (prev != jwt) {
-            app.preferences.jwt = jwt
-            app.preferences.authRequired = false
-            onAuthenticatedSessionActive()
+        if (app.preferences.jwt != jwt && !app.preferences.forceOfflineMode) {
+            viewModelScope.launch(Dispatchers.IO) {
+                app.localApiRouter.handleApiCall("GET", "https://api.longstoryshort.app/auth/user/", "Bearer $jwt", null)
+            }
         }
     }
 
     fun onAuthenticatedSessionActive() {
         val state = uiState.value
         if (!state.isSyncing && state.isOnline &&
-            (!state.snapshotStatus.isReady || state.prefs.lastFullSyncAtMs == 0L)
+            (!state.snapshotStatus.isReady || app.preferences.lastFullSyncAtMs == 0L || state.dirtyCharacters > 0)
         ) {
             syncNow(includeSnapshot = true)
         }
@@ -176,11 +175,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = if (app.preferences.forceOfflineMode) {
             "Включён автономный режим (изменения сохраняются локально)"
         } else {
+            SyncWorker.enqueueWhenOnline(app)
             "Автономный режим выключен"
         }
     }
 
     fun resolveConflict(charId: String, resolution: ConflictResolution) {
+        if (app.preferences.forceOfflineMode) {
+            _statusBanner.value = "Отключите автономный режим для разрешения конфликта"
+            return
+        }
         viewModelScope.launch {
             when (val res = app.syncEngine.resolveConflict(charId, resolution)) {
                 is SyncResult.Success -> {
