@@ -1,15 +1,18 @@
 package app.lss.offline.ui
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.print.PrintAttributes
 import android.print.PrintManager
+import android.provider.DocumentsContract
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -18,6 +21,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -76,6 +80,7 @@ import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebViewFeature
 import app.lss.offline.BuildConfig
 import app.lss.offline.LssApplication
+import app.lss.offline.core.UrlRouter
 import app.lss.offline.data.sync.ConflictResolution
 import app.lss.offline.webview.ApiBridgeController
 import app.lss.offline.webview.OfflineWebViewClient
@@ -91,6 +96,27 @@ class MainActivity : ComponentActivity() {
     private var webViewRef: WebView? = null
     private lateinit var bridgeController: ApiBridgeController
     private lateinit var offlineWebViewClient: OfflineWebViewClient
+    private var importCallback: ValueCallback<Array<Uri>>? = null
+    private val openCharacters = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files ->
+        val callback = importCallback ?: return@registerForActivityResult
+        importCallback = null
+        val accepted = files.takeIf { it.isNotEmpty() && isCharacterList(webViewRef?.url) &&
+            it.all { uri -> DocumentsContract.isDocumentUri(this, uri) }
+        }
+        callback.onReceiveValue(accepted?.toTypedArray())
+    }
+
+    private fun isCharacterList(url: String?): Boolean {
+        val uri = url?.let(Uri::parse) ?: return false
+        return uri.scheme == "https" && uri.encodedAuthority == UrlRouter.WEB_HOST &&
+            uri.encodedPath?.trimEnd('/') == "/characters/list"
+    }
+
+    override fun onDestroy() {
+        importCallback?.onReceiveValue(null)
+        importCallback = null
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -239,7 +265,23 @@ class MainActivity : ComponentActivity() {
 
         webView.webViewClient = offlineWebViewClient
 
-        webView.webChromeClient = WebChromeClient()
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams
+            ): Boolean {
+                if (!isCharacterList(view.url) || importCallback != null ||
+                    params.mode != FileChooserParams.MODE_OPEN_MULTIPLE
+                ) return false
+                importCallback = callback
+                try {
+                    openCharacters.launch(arrayOf("application/json"))
+                } catch (_: ActivityNotFoundException) {
+                    importCallback = null
+                    return false
+                }
+                return true
+            }
+        }
 
         webView.setDownloadListener(DownloadListener { url, _, contentDisposition, mimeType, _ ->
             handleDownload(url, contentDisposition, mimeType)

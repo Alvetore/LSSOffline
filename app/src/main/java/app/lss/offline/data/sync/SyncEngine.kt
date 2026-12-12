@@ -16,6 +16,9 @@ import app.lss.offline.data.db.SyncState
 import app.lss.offline.data.prefs.AppPreferences
 import java.time.Instant
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -235,7 +238,7 @@ class SyncEngine(
                 }
 
                 // 5. Prefetch spells and avatars
-                prefetchSpellsAndAvatars(jwt, userJson)
+                prefetchSpellsAndAvatars(jwt, userJson, refreshDetails = includeSnapshot)
                 if (BuildConfig.DEBUG) Log.i("LssSync", "Spells & avatars prefetched")
 
                 // 6. Prefetch Gatsby frontend snapshot (both Interactive & Classic sheets)
@@ -494,7 +497,7 @@ class SyncEngine(
         }
     }
 
-    private suspend fun prefetchSpellsAndAvatars(jwt: String, userJson: String) {
+    private suspend fun prefetchSpellsAndAvatars(jwt: String, userJson: String, refreshDetails: Boolean) {
         val spellEntities = mutableListOf<SpellEntity>()
 
         val allClasses = "artificer,bard,cleric,druid,paladin,ranger,sorcerer,warlock,wizard"
@@ -540,29 +543,123 @@ class SyncEngine(
             }
         }
 
-        for ((edition, ids) in idsByEdition) {
-            for (batch in ids.chunked(60)) {
-                val joined = batch.joinToString(",")
-                runCatching {
-                    val raw = api.getApi("/spells/list/?ids=$joined&full=true&description=true&edition=$edition", jwt)
-                    collectSpellsFromNestedArray(raw, edition, spellEntities)
-                }
-            }
-        }
         for ((edition, slugs) in slugsByEdition) {
             for (batch in slugs.chunked(60)) {
                 val joined = batch.joinToString(",")
                 runCatching {
                     val raw = api.getApi("/spells/by-slug/?slugs=$joined&edition=$edition", jwt)
-                    collectSpellsFromFlatArray(raw, edition, spellEntities)
+                    val matches = mutableListOf<SpellEntity>()
+                    collectSpellsFromFlatArray(raw, edition, matches)
+                    spellEntities.addAll(matches)
+                    idsByEdition.getOrPut(edition) { linkedSetOf() }.addAll(matches.map { it.spellId })
                 }
             }
         }
 
-        if (spellEntities.isNotEmpty()) {
-            db.spellDao().upsertAll(spellEntities)
+        // The interactive list has the casting stats, the description projection
+        // can omit them. Cache both for browsing and preparing new spells offline.
+        // Background saves only need the spells already on the sheets.
+        val listIds = idsByEdition.mapValuesTo(mutableMapOf()) { it.value.toMutableSet() }
+        if (refreshDetails) {
+            for (row in spellEntities) {
+                if (row.edition != "custom") {
+                    listIds.getOrPut(row.edition) { linkedSetOf() }.add(row.spellId)
+                }
+            }
         }
+        for ((edition, ids) in listIds) {
+            for (batch in ids.filter(::validId).chunked(60)) {
+                val joined = batch.joinToString(",")
+                for (projection in listOf("", "&full=true&description=true")) {
+                    requireOnline()
+                    try {
+                        val raw = api.getApiFast("/spells/list/?ids=$joined&edition=$edition$projection", jwt)
+                        collectSpellsFromNestedArray(raw, edition, spellEntities)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: java.io.IOException) {
+                        // Keep previously saved fields if a batch is unavailable.
+                        break
+                    }
+                }
+            }
+        }
+        cacheSpells(jwt, spellEntities)
+
+        // The list (even full=true) can contain only the description. Fetch the
+        // same detail document the modal uses, just for spells on these sheets.
+        val details = mutableListOf<SpellEntity>()
+        for ((edition, ids) in idsByEdition) {
+            for (batch in ids.filter(::validId).chunked(4)) {
+                requireOnline()
+                details += coroutineScope {
+                    batch.map { id ->
+                        async { fetchSpellDetail(id, edition, jwt, refreshDetails) }
+                    }.awaitAll().filterNotNull()
+                }
+            }
+        }
+        cacheSpells(jwt, details)
         snapshotManager.ensureAvatarsCached(avatarUrls)
+    }
+
+    private suspend fun fetchSpellDetail(id: String, edition: String, jwt: String, refresh: Boolean): SpellEntity? {
+        val row = db.spellDao().getByKey("$edition:$id")
+        val system = row?.let { json.parseToJsonElement(it.rawJson).jsonObject["system"] as? JsonObject }
+        if (!refresh && system != null &&
+            listOf("activation", "range", "duration", "components").all { system[it] is JsonObject }
+        ) return null
+
+        // Mirror the modal's SRD flag for built-in spells, not user-defined ones.
+        val source = system?.get("source") as? JsonObject
+        val srd = if ((source?.get("book") as? JsonPrimitive)?.content == "SRD") "srd=true&" else ""
+        return try {
+            val raw = api.getApiFast("/spells/$id?${srd}edition=$edition", jwt)
+            spellDetail(id, edition, raw)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null // A failed refresh must not erase a previously saved detail.
+        }
+    }
+
+    private fun spellDetail(id: String, edition: String, raw: String): SpellEntity? {
+        val obj = json.parseToJsonElement(raw) as? JsonObject ?: return null
+        if (obj["system"] !is JsonObject) return null
+        return toSpellEntity(obj, edition)?.takeIf { it.spellId == id }
+    }
+
+    suspend fun recordLiveSpell(id: String, edition: String, raw: String, jwt: String) {
+        val detail = spellDetail(id, edition, raw) ?: return
+        cacheSpells(jwt, listOf(detail))
+    }
+
+    private suspend fun cacheSpells(jwt: String, rows: List<SpellEntity>) {
+        if (rows.isEmpty()) return
+        db.withTransaction {
+            if (prefs.jwt != jwt) return@withTransaction
+            val dao = db.spellDao()
+            val saved = rows.map { it.cacheKey }.distinct().chunked(900)
+                .flatMap { dao.getByKeys(it) }.associateBy { it.cacheKey }
+            val updates = mutableMapOf<String, SpellEntity>()
+            for (row in rows) {
+                val old = updates[row.cacheKey] ?: saved[row.cacheKey]
+                updates[row.cacheKey] = if (old == null || old.rawJson == row.rawJson) row else mergeSpell(old, row)
+            }
+            dao.upsertAll(updates.values.filter { it != saved[it.cacheKey] })
+        }
+    }
+
+    // Available spells carry classes and components, lists supply descriptions,
+    // detail responses supply activation, range and duration. All share one key.
+    private fun mergeSpell(old: SpellEntity, update: SpellEntity): SpellEntity {
+        val base = json.parseToJsonElement(old.rawJson).jsonObject
+        val next = json.parseToJsonElement(update.rawJson).jsonObject
+        val fields = (base + next).toMutableMap()
+        val system = base["system"] as? JsonObject
+        val changes = next["system"] as? JsonObject
+        if (system != null) fields["system"] = JsonObject(system + changes.orEmpty())
+        return update.copy(slug = update.slug.ifBlank { old.slug }, rawJson = JsonObject(fields).toString())
     }
 
     private fun collectSpellsFromFlatArray(

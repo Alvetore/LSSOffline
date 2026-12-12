@@ -63,6 +63,23 @@ class CharacterDocumentMergerTest {
     }
 
     @Test
+    fun `loads available spell ids in the sheet rules edition`() {
+        val doc = """{"edition":"2014","spells":{"edition":"2024"},"data":"{\"spellsInfo\":{\"available\":{\"spells\":[\"65c0a1b2c3d4e5f60718293d\"]}}}"}"""
+        val assets = CharacterDocumentMerger.extractAssetRequirements(doc)
+        assertEquals("2014", assets.edition)
+        assertEquals(setOf("65c0a1b2c3d4e5f60718293d"), assets.spellIds)
+    }
+
+    @Test
+    fun `opening rich text drops only generated toolbar ids without editing the sheet`() {
+        val original = """{"data":"{\"text\":{\"traits\":{\"value\":{\"id\":\"hover-toolbar-traits-0576658\",\"data\":{\"text\":\"A\"}}}}}"}"""
+        val opened = """{"data":"{\"text\":{\"traits\":{\"value\":{\"data\":{\"text\":\"A\"}}}}}","wizard":{}}"""
+        assertTrue(CharacterDocumentMerger.isNoOpPatch(original, opened))
+        assertTrue(!CharacterDocumentMerger.isNoOpPatch(original, opened.replace("A", "B")))
+        assertTrue(!CharacterDocumentMerger.isNoOpPatch(original.replace("hover-toolbar-traits", "resource"), opened))
+    }
+
+    @Test
     fun `extracts spell ids, slugs, and normalized avatars from character doc`() {
         val doc = """
             {

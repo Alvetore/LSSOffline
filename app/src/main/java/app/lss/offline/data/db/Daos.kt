@@ -44,8 +44,14 @@ interface CharacterDao {
 
 @Dao
 interface SpellDao {
+    @Query("SELECT * FROM spells WHERE cacheKey = :key")
+    suspend fun getByKey(key: String): SpellEntity?
+
     @Query("SELECT * FROM spells")
     suspend fun getAll(): List<SpellEntity>
+
+    @Query("SELECT * FROM spells WHERE cacheKey IN (:keys)")
+    suspend fun getByKeys(keys: List<String>): List<SpellEntity>
 
     @Query("SELECT * FROM spells WHERE edition = :edition")
     suspend fun getByEdition(edition: String): List<SpellEntity>

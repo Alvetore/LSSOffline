@@ -75,9 +75,24 @@ object CharacterDocumentMerger {
         if (oldData == newData) return true
         val oldObj = runCatching { json.parseToJsonElement(oldData).jsonObject }.getOrNull() ?: return false
         val newObj = runCatching { json.parseToJsonElement(newData).jsonObject }.getOrNull() ?: return false
-        val oldNorm = JsonObject(oldObj.filterKeys { it != "createdAt" })
-        val newNorm = JsonObject(newObj.filterKeys { it != "createdAt" })
-        return oldNorm == newNorm
+        return comparableData(oldObj) == comparableData(newObj)
+    }
+
+    // LSS removes generated editor toolbar IDs when it opens a rich text field.
+    // Normalize only these UI IDs for comparison. Never strip IDs from saved data.
+    private fun comparableData(data: JsonObject): JsonObject {
+        val fields = data.toMutableMap()
+        fields.remove("createdAt")
+        val text = fields["text"] as? JsonObject ?: return JsonObject(fields)
+        fields["text"] = JsonObject(text.mapValues { (key, block) ->
+            val value = (block as? JsonObject)?.get("value") as? JsonObject ?: return@mapValues block
+            val id = (value["id"] as? JsonPrimitive)?.content ?: return@mapValues block
+            val prefix = "hover-toolbar-$key-"
+            if (value["data"] is JsonObject && id.startsWith(prefix) &&
+                id.length > prefix.length && id.drop(prefix.length).all { it.isDigit() }
+            ) JsonObject(block + ("value" to JsonObject(value - "id"))) else block
+        })
+        return JsonObject(fields)
     }
 
     fun applyLocalPatch(
@@ -179,14 +194,15 @@ object CharacterDocumentMerger {
         val doc = runCatching { json.parseToJsonElement(charRawJson).jsonObject }.getOrNull()
             ?: return CharacterAssetRequirements("2024", emptySet(), emptySet(), emptySet())
 
-        val edition = doc["edition"]?.jsonPrimitive?.content?.takeIf { it == "2014" || it == "2024" }
-            ?: "2024"
+        val spellsObj = doc["spells"] as? JsonObject
+        val edition = listOf(doc["edition"], spellsObj?.get("edition"))
+            .mapNotNull { (it as? JsonPrimitive)?.content }
+            .firstOrNull { it == "2014" || it == "2024" } ?: "2024"
 
         val spellIds = linkedSetOf<String>()
         val spellSlugs = linkedSetOf<String>()
         val avatarUrls = linkedSetOf<String>()
 
-        val spellsObj = doc["spells"] as? JsonObject
         if (spellsObj != null) {
             for (listKey in listOf("book", "prepared", "slotless")) {
                 val arr = spellsObj[listKey] as? JsonArray ?: continue
@@ -216,6 +232,11 @@ object CharacterDocumentMerger {
         val dataStr = runCatching { doc["data"]?.jsonPrimitive?.content }.getOrNull()
         if (!dataStr.isNullOrBlank()) {
             val dataObj = runCatching { json.parseToJsonElement(dataStr).jsonObject }.getOrNull()
+            val info = dataObj?.get("spellsInfo") as? JsonObject
+            val available = info?.get("available") as? JsonObject
+            (available?.get("spells") as? JsonArray)?.forEach { item ->
+                (item as? JsonPrimitive)?.content?.takeIf(::isMongoObjectId)?.let(spellIds::add)
+            }
             val avatarObj = dataObj?.get("avatar") as? JsonObject
             if (avatarObj != null) {
                 for (key in listOf("jpeg", "webp", "url")) {

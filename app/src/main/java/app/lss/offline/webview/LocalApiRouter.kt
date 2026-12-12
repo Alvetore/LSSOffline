@@ -384,20 +384,25 @@ class LocalApiRouter(
         activeJwt: String?,
         isOnline: Boolean
     ): BridgeHttpResponse {
+        val params = SpellQueryResolver.parseQueryParams(query)
+        val edition = params["edition"]?.takeIf { it == "2014" || it == "2024" } ?: "2024"
+        val detailId = spellDetailRegex.matchEntire(path)?.groupValues?.get(1)
+            ?.takeUnless { it in setOf("list", "by-slug", "available", "custom", "classes") }
         if (isOnline && !activeJwt.isNullOrBlank()) {
             try {
                 val live = api.getApi(pathWithQuery, activeJwt)
-                if (path == "/spells/custom/" || path == "/spells/classes/") {
+                if (detailId != null) {
+                    syncEngine.recordLiveSpell(detailId, edition, live, activeJwt)
+                } else if (path == "/spells/custom/" || path == "/spells/classes/") {
                     cacheForSession(activeJwt, pathWithQuery, live)
                 }
                 return BridgeHttpResponse(200, "OK", live)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Fall back to local spell resolver
             }
         }
-
-        val params = SpellQueryResolver.parseQueryParams(query)
-        val edition = params["edition"]?.takeIf { it == "2014" || it == "2024" } ?: "2024"
 
         return when {
             path == "/spells/list/" || path == "/spells/list" -> {
@@ -437,16 +442,10 @@ class LocalApiRouter(
             }
 
             else -> {
-                val match = spellDetailRegex.matchEntire(path)
-                val id = match?.groupValues?.get(1)
-                if (!id.isNullOrBlank() && id !in setOf("list", "by-slug", "available", "custom", "classes")) {
-                    val spells = db.spellDao().getAll().map {
-                        CachedSpellRecord(it.spellId, it.slug, it.edition, it.rawJson)
-                    }
-                    val found = SpellQueryResolver.findSpellById(id, edition, spells)
-                    if (found != null) {
-                        return BridgeHttpResponse(200, "OK", found)
-                    }
+                if (detailId != null) {
+                    val dao = db.spellDao()
+                    val found = dao.getByKey("$edition:$detailId") ?: dao.getByKey("custom:$detailId")
+                    if (found != null) return BridgeHttpResponse(body = found.rawJson)
                 }
                 BridgeHttpResponse(200, "OK", "[]")
             }

@@ -50,6 +50,7 @@ class OfflineSyncEndToEndTest {
 
     private var lastServerPatchBody: String? = null
     private var serverForceConflict = false
+    @Volatile private var spellDetailStatus = 200
 
     @Before
     fun setUp() {
@@ -127,13 +128,24 @@ class OfflineSyncEndToEndTest {
                         jsonResp(kotlinx.serialization.json.JsonObject(copy).toString())
                     }
                     path == "/spells/available/" ->
-                        jsonResp("""[[],[],[],[{"_id":"sp1","slug":"fireball","name":"Огненный шар","level":3,"classes":["wizard"]}],[],[],[],[],[],[]]""")
+                        jsonResp("""[[{"_id":"sp2","slug":"mending","classes":["wizard"],"system":{"level":0,"components":{"somatic":true}}}],[],[],[{"_id":"sp1","slug":"fireball","name":"Огненный шар","level":3,"classes":["wizard"],"system":{"source":{"book":"SRD"},"components":{"vocal":true}}}],[],[],[],[],[],[]]""")
+                    path == "/spells/sp1" && query == "edition=2014" ->
+                        jsonResp("""{"_id":"sp1","system":{"activation":{"type":"reaction"}}}""")
+                    path == "/spells/sp1" && query == "srd=true&edition=2024" ->
+                        jsonResp("""{"_id":"sp1","system":{"activation":{"type":"action"},"range":{"units":"ft","value":150},"duration":{"units":"inst"}}}""")
+                            .setResponseCode(spellDetailStatus)
                     path == "/spells/list/" -> {
-                        if (query.contains("sp1")) {
-                            jsonResp("""[[{"_id":"sp1","slug":"fireball","name":"Огненный шар"}]]""")
-                        } else {
-                            jsonResp("[]")
+                        val spells = mutableListOf<String>()
+                        if (query.contains("sp1") && query.contains("description=true")) {
+                            spells += """{"_id":"sp1","slug":"fireball","name":"Огненный шар","system":{"description":{"value":"Вспышка"}}}"""
                         }
+                        if (query.contains("sp2")) {
+                            spells += if (query.contains("description=true"))
+                                """{"_id":"sp2","system":{"description":{"value":"Починка"}}}"""
+                            else
+                                """{"_id":"sp2","system":{"activation":{"type":"minute"},"range":{"units":"touch"},"duration":{"units":"inst"}}}"""
+                        }
+                        jsonResp("[[${spells.joinToString(",")}]]")
                     }
                     path == "/spells/by-slug/" ->
                         jsonResp("""[{"_id":"sp1","slug":"fireball","name":"Огненный шар"}]""")
@@ -164,6 +176,53 @@ class OfflineSyncEndToEndTest {
     fun tearDown() {
         db.close()
         server.shutdown()
+    }
+
+    @Test
+    fun unpreparedSpellHasStatsAndDescriptionAfterFullSync() = runBlocking {
+        assertTrue(syncEngine.syncAll() is SyncResult.Success)
+        prefs.forceOfflineMode = true
+        val response = router.handleApiCall("GET", "https://api.longstoryshort.app/spells/sp2?edition=2024", null, null)
+        val system = json.parseToJsonElement(response.body).jsonObject.getValue("system").jsonObject
+        assertEquals("minute", system.getValue("activation").jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals("touch", system.getValue("range").jsonObject.getValue("units").jsonPrimitive.content)
+        assertEquals("inst", system.getValue("duration").jsonObject.getValue("units").jsonPrimitive.content)
+        assertEquals("true", system.getValue("components").jsonObject.getValue("somatic").jsonPrimitive.content)
+        assertEquals("Починка", system.getValue("description").jsonObject.getValue("value").jsonPrimitive.content)
+    }
+
+    @Test
+    fun cachedSpellDetailsSurviveFailedRefreshAndStayInTheirEdition() = runBlocking {
+        assertTrue(syncEngine.syncAll() is SyncResult.Success)
+        val url = "https://api.longstoryshort.app/spells/sp1"
+        spellDetailStatus = 503
+        assertTrue(syncEngine.syncAll() is SyncResult.Success)
+        prefs.forceOfflineMode = true
+        val system = json.parseToJsonElement(router.handleApiCall("GET", "$url?srd=true&edition=2024", null, null).body)
+            .jsonObject.getValue("system").jsonObject
+        assertEquals("action", system.getValue("activation").jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals("150", system.getValue("range").jsonObject.getValue("value").jsonPrimitive.content)
+        assertEquals("inst", system.getValue("duration").jsonObject.getValue("units").jsonPrimitive.content)
+        assertEquals("true", system.getValue("components").jsonObject.getValue("vocal").jsonPrimitive.content)
+        assertEquals("Вспышка", system.getValue("description").jsonObject.getValue("value").jsonPrimitive.content)
+        val other = router.handleApiCall("GET", "$url?edition=2014", null, null)
+        assertTrue(!other.body.contains("activation"))
+        val available = router.handleApiCall("GET", "https://api.longstoryshort.app/spells/available/?classes=wizard&edition=2024", null, null)
+        assertTrue(available.body.contains("fireball"))
+    }
+
+    @Test
+    fun liveSpellDetailOnlyUpdatesMatchingSessionAndId() = runBlocking {
+        val raw = """{"_id":"sp1","system":{"activation":{"type":"action"}}}"""
+        syncEngine.recordLiveSpell("sp1", "2024", raw, "different-session")
+        syncEngine.recordLiveSpell("wrong", "2024", raw, "test-jwt-token")
+        assertEquals(0, db.spellDao().countAll())
+        val url = "https://api.longstoryshort.app/spells/sp1"
+        val live = router.handleApiCall("GET", "$url?edition=2014", null, null)
+        assertTrue(live.body.contains("reaction"))
+        prefs.forceOfflineMode = true
+        assertEquals(live.body, router.handleApiCall("GET", "$url/?edition=2014", null, null).body)
+        assertEquals("[]", router.handleApiCall("GET", "$url?edition=2024", null, null).body)
     }
 
     @Test
@@ -204,7 +263,8 @@ class OfflineSyncEndToEndTest {
         val spellsOffline = router.handleApiCall("GET", "https://api.longstoryshort.app/spells/list/?ids=sp1&edition=2024", null, null)
         assertEquals(200, spellsOffline.status)
         val spellArr = json.parseToJsonElement(spellsOffline.body).jsonArray
-        assertEquals("Огненный шар", spellArr[0].jsonArray[0].jsonObject["name"]?.jsonPrimitive?.content)
+        assertTrue(spellArr[0].jsonArray.isEmpty())
+        assertEquals("Огненный шар", spellArr[3].jsonArray.single().jsonObject["name"]?.jsonPrimitive?.content)
 
         // Step 6a: Return home to Wi-Fi, server unchanged -> flush succeeds cleanly
         prefs.forceOfflineMode = false
@@ -242,7 +302,7 @@ class OfflineSyncEndToEndTest {
 
     private fun currentServerCharJson(): String {
         val escaped = json.encodeToString(kotlinx.serialization.serializer<String>(), serverCharData)
-        return """{"_id":"c1","updatedAt":"$serverCharUpdatedAt","edition":"2024","sheetEdition":"2024","access":"owner","spells":{"mode":"cards","prepared":["sp1"],"book":["sp1"],"slotless":[],"granted":[],"pending":[]},"wizard":{"dismissed":true},"data":$escaped}"""
+        return """{"_id":"c1","updatedAt":"$serverCharUpdatedAt","edition":"2024","sheetEdition":"2024","access":"owner","spells":{"mode":"cards","prepared":["fireball"],"book":["fireball"],"slotless":[],"granted":[{"id":"sp1"}],"pending":[]},"wizard":{"dismissed":true},"data":$escaped}"""
     }
 
     private fun jsonResp(body: String): MockResponse =

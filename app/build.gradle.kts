@@ -14,8 +14,8 @@ android {
         applicationId = "app.lss.offline"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.2"
+        versionCode = 3
+        versionName = "0.2.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

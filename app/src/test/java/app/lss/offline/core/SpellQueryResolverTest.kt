@@ -17,16 +17,15 @@ class SpellQueryResolverTest {
     )
 
     @Test
-    fun `spells list returns 2D nested array matching edition and empty for none`() {
+    fun `prepared spells are separated by level even when the character has no cantrips`() {
         assertEquals("[]", SpellQueryResolver.buildSpellListResponse("none", "2024", sampleSpells))
-
-        val body = SpellQueryResolver.buildSpellListResponse("s1,s2", "2024", sampleSpells)
+        assertEquals("[]", SpellQueryResolver.buildSpellListResponse("s2", "2014", sampleSpells))
+        val body = SpellQueryResolver.buildSpellListResponse("s1,s2,s2", "2024", sampleSpells)
         val outer = json.parseToJsonElement(body).jsonArray
-        assertEquals(1, outer.size)
-        val inner = outer[0].jsonArray
-        assertEquals(2, inner.size)
-        assertEquals("Огненный шар", inner[0].jsonObject["name"]?.jsonPrimitive?.content)
-        assertEquals("Щит", inner[1].jsonObject["name"]?.jsonPrimitive?.content)
+        assertEquals(10, outer.size)
+        assertEquals(0, outer[0].jsonArray.size)
+        assertEquals("Щит", outer[1].jsonArray.single().jsonObject["name"]?.jsonPrimitive?.content)
+        assertEquals("Огненный шар", outer[3].jsonArray.single().jsonObject["name"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -82,5 +81,9 @@ class SpellQueryResolverTest {
         for (lvl in 2..9) {
             assertEquals(0, circles[lvl].jsonArray.size)
         }
+        val prepared = SpellQueryResolver.buildSpellListResponse("m2,m1,m3", "2024", lssApiSpells)
+        val levels = json.parseToJsonElement(prepared).jsonArray
+        assertEquals(1, levels[0].jsonArray.size)
+        assertEquals(listOf("m3", "m2"), levels[1].jsonArray.map { it.jsonObject["_id"]!!.jsonPrimitive.content })
     }
 }

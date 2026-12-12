@@ -1,9 +1,12 @@
 package app.lss.offline.core
 
 import java.net.URLDecoder
+import java.text.Collator
+import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -32,10 +35,7 @@ object SpellQueryResolver {
         return map
     }
 
-    /**
-     * LSS `/spells/list/?ids=...&edition=...` returns a nested 2D JSON array:
-     * `[[spell1, spell2, ...]]`, or `[]` when `ids=none` / empty.
-     */
+    // Both sheet views use the array index as the spell level (0 = cantrips).
     fun buildSpellListResponse(
         idsParam: String?,
         edition: String,
@@ -50,12 +50,9 @@ object SpellQueryResolver {
         if (requestedIds.isEmpty()) return "[]"
 
         val byEditionAndId = spells.filter { it.edition == edition }.associateBy { it.spellId }
-        val byAnyId = spells.associateBy { it.spellId }
-
-        val matched = requestedIds.mapNotNull { id ->
-            (byEditionAndId[id] ?: byAnyId[id])?.rawJson
-        }
-        return if (matched.isEmpty()) "[]" else "[[${matched.joinToString(",")}]]"
+        val custom = spells.filter { it.edition == "custom" }.associateBy { it.spellId }
+        val matched = requestedIds.distinct().mapNotNull { byEditionAndId[it] ?: custom[it] }
+        return if (matched.isEmpty()) "[]" else groupByLevel(matched)
     }
 
     /**
@@ -99,20 +96,27 @@ object SpellQueryResolver {
             ?.toSet()
             ?: emptySet()
 
-        val buckets = Array(10) { mutableListOf<String>() }
         val candidates = spells.filter { it.edition == edition || it.edition == "custom" }
+        return groupByLevel(candidates, requestedClasses)
+    }
 
-        for (record in candidates) {
+    private fun groupByLevel(spells: List<CachedSpellRecord>, requestedClasses: Set<String> = emptySet()): String {
+        val buckets = Array(10) { mutableListOf<JsonObject>() }
+        for (record in spells) {
             val obj = runCatching { json.parseToJsonElement(record.rawJson).jsonObject }.getOrNull()
                 ?: continue
             if (requestedClasses.isNotEmpty() && !matchesAnyClass(obj, requestedClasses)) {
                 continue
             }
             val level = extractSpellLevel(obj).coerceIn(0, 9)
-            buckets[level].add(record.rawJson)
+            buckets[level].add(obj)
         }
 
-        return "[${buckets.joinToString(",") { "[${it.joinToString(",")}]" }}]"
+        // LSS sorts each level by name, independently of the order of IDs in the export.
+        val byName = compareBy<JsonObject, String>(Collator.getInstance(Locale.forLanguageTag("ru"))) {
+            (it["name"] as? JsonPrimitive)?.content.orEmpty()
+        }
+        return JsonArray(buckets.map { JsonArray(it.sortedWith(byName)) }).toString()
     }
 
     private fun extractSpellLevel(obj: JsonObject): Int {
