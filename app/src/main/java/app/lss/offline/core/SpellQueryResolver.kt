@@ -35,6 +35,19 @@ object SpellQueryResolver {
         return map
     }
 
+    private fun indexSpells(
+        edition: String,
+        spells: List<CachedSpellRecord>,
+        key: (CachedSpellRecord) -> String
+    ): Map<String, CachedSpellRecord> = buildMap {
+        for (spell in spells) {
+            when (spell.edition) {
+                edition -> put(key(spell), spell)
+                "custom" -> putIfAbsent(key(spell), spell)
+            }
+        }
+    }
+
     // Both sheet views use the array index as the spell level (0 = cantrips).
     fun buildSpellListResponse(
         idsParam: String?,
@@ -49,9 +62,8 @@ object SpellQueryResolver {
 
         if (requestedIds.isEmpty()) return "[]"
 
-        val byEditionAndId = spells.filter { it.edition == edition }.associateBy { it.spellId }
-        val custom = spells.filter { it.edition == "custom" }.associateBy { it.spellId }
-        val matched = requestedIds.distinct().mapNotNull { byEditionAndId[it] ?: custom[it] }
+        val byId = indexSpells(edition, spells) { it.spellId }
+        val matched = requestedIds.distinct().mapNotNull { byId[it] }
         return if (matched.isEmpty()) "[]" else groupByLevel(matched)
     }
 
@@ -71,12 +83,8 @@ object SpellQueryResolver {
 
         if (requestedSlugs.isEmpty()) return "[]"
 
-        val byEditionAndSlug = spells.filter { it.edition == edition }.associateBy { it.slug }
-        val byAnySlug = spells.associateBy { it.slug }
-
-        val matched = requestedSlugs.mapNotNull { slug ->
-            (byEditionAndSlug[slug] ?: byAnySlug[slug])?.rawJson
-        }
+        val bySlug = indexSpells(edition, spells) { it.slug }
+        val matched = requestedSlugs.distinct().mapNotNull { bySlug[it]?.rawJson }
         return "[${matched.joinToString(",")}]"
     }
 
@@ -96,11 +104,11 @@ object SpellQueryResolver {
             ?.toSet()
             ?: emptySet()
 
-        val candidates = spells.filter { it.edition == edition || it.edition == "custom" }
-        return groupByLevel(candidates, requestedClasses)
+        val candidates = indexSpells(edition, spells) { it.spellId }
+        return groupByLevel(candidates.values, requestedClasses)
     }
 
-    private fun groupByLevel(spells: List<CachedSpellRecord>, requestedClasses: Set<String> = emptySet()): String {
+    private fun groupByLevel(spells: Collection<CachedSpellRecord>, requestedClasses: Set<String> = emptySet()): String {
         val buckets = Array(10) { mutableListOf<JsonObject>() }
         for (record in spells) {
             val obj = runCatching { json.parseToJsonElement(record.rawJson).jsonObject }.getOrNull()
@@ -131,14 +139,6 @@ object SpellQueryResolver {
         }
         return topLevel ?: 0
     }
-
-    fun findSpellById(
-        spellId: String,
-        edition: String,
-        spells: List<CachedSpellRecord>
-    ): String? =
-        spells.firstOrNull { it.spellId == spellId && it.edition == edition }?.rawJson
-            ?: spells.firstOrNull { it.spellId == spellId }?.rawJson
 
     private fun matchesAnyClass(obj: JsonObject, requestedClasses: Set<String>): Boolean {
         val classesArr = obj["classes"] as? JsonArray ?: return false

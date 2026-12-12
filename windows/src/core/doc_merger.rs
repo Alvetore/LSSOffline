@@ -1,5 +1,5 @@
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::url_router;
 
@@ -88,9 +88,24 @@ fn are_data_strings_equivalent(old_data: &str, new_data: &str) -> bool {
     ) else {
         return false;
     };
-    old_obj.remove("createdAt");
-    new_obj.remove("createdAt");
-    Value::Object(old_obj) == Value::Object(new_obj)
+    for data in [&mut old_obj, &mut new_obj] {
+        data.remove("createdAt");
+        // Opening an editor drops its generated toolbar ID. Ignore it only for comparison.
+        if let Some(Value::Object(text)) = data.get_mut("text") {
+            for (key, block) in text {
+                let Some(Value::Object(value)) = block.get_mut("value") else {
+                    continue;
+                };
+                let generated = value.get("id").and_then(Value::as_str)
+                    .and_then(|id| id.strip_prefix(&format!("hover-toolbar-{key}-")))
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
+                if generated && value.get("data").is_some_and(Value::is_object) {
+                    value.remove("id");
+                }
+            }
+        }
+    }
+    old_obj == new_obj
 }
 
 pub fn apply_local_patch(
@@ -221,10 +236,11 @@ pub fn extract_asset_requirements(char_raw_json: &str) -> CharacterAssetRequirem
         return empty;
     };
 
-    let edition = doc
-        .get("edition")
-        .and_then(|v| v.as_str())
-        .filter(|e| *e == "2014" || *e == "2024")
+    let edition = [doc.get("edition"), doc.get("spells").and_then(|s| s.get("edition"))]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|e| matches!(*e, "2014" | "2024"))
         .unwrap_or("2024")
         .to_string();
 
@@ -274,6 +290,12 @@ pub fn extract_asset_requirements(char_raw_json: &str) -> CharacterAssetRequirem
 
     if let Some(data_str) = doc.get("data").and_then(|v| v.as_str()) {
         if let Ok(Value::Object(data_obj)) = serde_json::from_str::<Value>(data_str) {
+            if let Some(Value::Array(ids)) = data_obj.get("spellsInfo")
+                .and_then(|info| info.pointer("/available/spells"))
+            {
+                spell_ids.extend(ids.iter().filter_map(Value::as_str)
+                    .filter(|id| is_mongo_object_id(id)).map(str::to_owned));
+            }
             if let Some(Value::Object(avatar_obj)) = data_obj.get("avatar") {
                 for key in ["jpeg", "webp", "url"] {
                     if let Some(u) = avatar_obj
@@ -289,7 +311,6 @@ pub fn extract_asset_requirements(char_raw_json: &str) -> CharacterAssetRequirem
         }
     }
 
-    let _ = BTreeMap::<String, Value>::new();
     CharacterAssetRequirements {
         edition,
         spell_ids,
@@ -305,6 +326,15 @@ fn is_mongo_object_id(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_id_is_ignored_only_when_comparing_the_matching_field() {
+        let source = r#"{"data":"{\"text\":{\"note\":{\"value\":{\"id\":\"hover-toolbar-note-123\",\"data\":{\"text\":\"a\"}}}}}"}"#;
+        let opened = r#"{"data":"{\"text\":{\"note\":{\"value\":{\"data\":{\"text\":\"a\"}}}}}"}"#;
+        assert!(is_no_op_patch(Some(source), opened));
+        assert!(!is_no_op_patch(Some(source), &opened.replace("\"a", "\"b")));
+        assert!(!is_no_op_patch(Some(&source.replace("note-123", "other-123")), opened));
+    }
 
     #[test]
     fn detects_noop_patch_and_merges() {

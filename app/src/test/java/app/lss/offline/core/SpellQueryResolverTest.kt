@@ -30,6 +30,7 @@ class SpellQueryResolverTest {
 
     @Test
     fun `spells by-slug returns flat array matching edition`() {
+        assertEquals("[]", SpellQueryResolver.buildSpellsBySlugResponse("shield", "2014", sampleSpells))
         val body = SpellQueryResolver.buildSpellsBySlugResponse("fireball", "2014", sampleSpells)
         val arr = json.parseToJsonElement(body).jsonArray
         assertEquals(1, arr.size)
@@ -44,8 +45,16 @@ class SpellQueryResolverTest {
         assertEquals(0, circles[0].jsonArray.size)
         assertEquals("Щит", circles[1].jsonArray[0].jsonObject["name"]?.jsonPrimitive?.content)
         assertEquals("Огненный шар", circles[3].jsonArray[0].jsonObject["name"]?.jsonPrimitive?.content)
-        assertEquals(null, SpellQueryResolver.findSpellById("missing", "2024", sampleSpells)?.let { it })
-        assertEquals(true, SpellQueryResolver.findSpellById("s1", "2024", sampleSpells)?.contains("Огненный шар"))
+    }
+
+    @Test
+    fun `custom and sheet projections of the same spell only appear once`() {
+        val custom = sampleSpells[1].copy(edition = "custom")
+        val spells = listOf(custom) + sampleSpells
+        for (edition in listOf("2014", "2024")) {
+            val body = SpellQueryResolver.buildAvailableSpellsResponse("wizard", edition, spells)
+            assertEquals(1, json.parseToJsonElement(body).jsonArray[1].jsonArray.size)
+        }
     }
 
     @Test

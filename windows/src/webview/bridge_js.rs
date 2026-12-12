@@ -1,4 +1,5 @@
 pub fn build_document_start_js(is_initially_offline: bool) -> String {
+    let sheet_css = serde_json::Value::String(include_str!("../../../shared/res/raw/sheet.css").into());
     let init_flag = if is_initially_offline { "true" } else { "false" };
     format!(
         r#"(function() {{
@@ -7,6 +8,7 @@ pub fn build_document_start_js(is_initially_offline: bool) -> String {
   window.__lssOfflineBridgeInstalled = true;
 
   const OFFLINE_STYLE_ID = 'lss-offline-chrome-style';
+  const SHEET_CSS = {sheet_css};
   const OFFLINE_CSS = 'header.nav-wrap, footer.footer {{ display: none !important; }}';
   let desiredOfflineChrome = {init_flag};
 
@@ -23,7 +25,7 @@ pub fn build_document_start_js(is_initially_offline: bool) -> String {
         }}
       }}
       if (styleEl) {{
-        const nextText = desiredOfflineChrome ? OFFLINE_CSS : '';
+        const nextText = SHEET_CSS + (desiredOfflineChrome ? OFFLINE_CSS : '');
         if (styleEl.textContent !== nextText) {{
           styleEl.textContent = nextText;
         }}

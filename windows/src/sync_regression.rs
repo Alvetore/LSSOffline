@@ -200,6 +200,97 @@ fn invalid_list_preserves_cache() {
         "server list={{}}, sync={result:?}, cached c1 gone"
     );
 }
+
+#[test]
+fn offline_cards_merge_catalog_and_sheet_details_across_refreshes() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_card = fail.clone();
+    let r = setup(move |m, p, b| {
+        let body = match p {
+            "/character/list/" => r#"[{"_id":"c1"}]"#,
+            "/character/c1/" => {
+                r#"{"_id":"c1","edition":"2024","spells":{"prepared":["zeta"],"granted":[{"id":"s2"}]},"data":"{\"spellsInfo\":{\"available\":{\"spells\":[\"0123456789abcdef01234567\"]}}}"}"#
+            }
+            p if p.starts_with("/spells/available/") && p.ends_with("edition=2024") => {
+                r#"[[{"_id":"s3","name":"Заговор","system":{"components":{"vocal":true}}}]]"#
+            }
+            "/spells/by-slug/?slugs=zeta&edition=2024" => {
+                r#"[{"_id":"s1","slug":"zeta","name":"Ясность","system":{"level":1,"source":{"book":"SRD"},"components":{"somatic":true}}}]"#
+            }
+            p if p.starts_with("/spells/list/")
+                && p.contains("s3")
+                && p.contains("description=true") =>
+            {
+                r#"[[{"_id":"s3","system":{"description":{"value":"Текст"}}}],[{"_id":"s1","system":{"description":{"value":"Описание"}}}]]"#
+            }
+            p if p.starts_with("/spells/list/") && p.contains("s3") => {
+                r#"[[{"_id":"s3","system":{"activation":{"type":"minute"},"range":{"units":"touch"},"duration":{"units":"inst"}}}]]"#
+            }
+            "/spells/s1?srd=true&edition=2024" => {
+                if fail_card.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (503, "{}".into());
+                }
+                r#"{"_id":"s1","system":{"activation":{"type":"reaction"},"range":{"units":"ft","value":60},"duration":{"units":"round"}}}"#
+            }
+            "/spells/s2?edition=2024" => r#"{"_id":"s2","name":"Аура","system":{"level":1}}"#,
+            "/spells/0123456789abcdef01234567?edition=2024" => {
+                r#"{"_id":"0123456789abcdef01234567","system":{"level":2}}"#
+            }
+            _ => return server(m, p, b),
+        };
+        (200, body.into())
+    });
+    for unavailable in [false, true] {
+        fail.store(unavailable, std::sync::atomic::Ordering::SeqCst);
+        let result = r.sync_engine.sync_all(false);
+        assert!(
+            matches!(
+                result,
+                crate::sync::sync_engine::SyncResult::Success {
+                    spells_count: 4,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        let offline = |path: &str| {
+            let url = format!("https://api.longstoryshort.app/spells/{path}");
+            let response = r.handle_api_call("GET", &url, None, None, false).0;
+            serde_json::from_str::<serde_json::Value>(&response.body).unwrap()
+        };
+        let card = offline("s1?edition=2024");
+        let system = &card["system"];
+        assert_eq!(system["activation"]["type"], "reaction");
+        assert_eq!(system["range"]["value"], 60);
+        assert_eq!(system["duration"]["units"], "round");
+        assert_eq!(system["components"]["somatic"], true);
+        assert_eq!(system["description"]["value"], "Описание");
+        assert_eq!(offline("s1?edition=2014"), serde_json::json!([]));
+        let ready = offline("s3?edition=2024");
+        assert_eq!(ready["system"]["description"]["value"], "Текст");
+        assert_eq!(ready["system"]["range"]["units"], "touch");
+        assert_eq!(ready["system"]["components"]["vocal"], true);
+        let list = offline("list/?ids=s1,s2,s2,s3&edition=2024");
+        assert_eq!(list[0][0]["_id"], "s3");
+        assert_eq!(list[1].as_array().unwrap().len(), 2);
+        assert_eq!(list[1][0]["_id"], "s2");
+        assert_eq!(list[1][1], card);
+    }
+}
+
+#[test]
+fn live_spell_is_cached_only_for_the_requested_id_and_edition() {
+    let r = setup(|_, _, _| (200, r#"{"_id":"sp1","system":{"level":1}}"#.into()));
+    let get = |id: &str, online| {
+        let url = format!("https://api.longstoryshort.app/spells/{id}/?edition=2014");
+        r.handle_api_call("GET", &url, None, None, online).0.body
+    };
+    get("sp2", true);
+    assert_eq!(r.storage.count_spells(), 0);
+    let live = get("sp1", true);
+    assert_eq!(get("sp1", false), live);
+    assert!(r.storage.get_spell("2024", "sp1").is_none());
+}
 #[test]
 fn list_without_required_id() {
     let r = setup(|m, p, b| {

@@ -5,6 +5,7 @@ import android.webkit.CookieManager
 import android.webkit.WebView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import app.lss.offline.R
 import app.lss.offline.data.prefs.AppPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,9 +76,11 @@ class ApiBridgeController(
         }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            val sheetCss = webView.resources.openRawResource(R.raw.sheet)
+                .bufferedReader().use { it.readText() }
             WebViewCompat.addDocumentStartJavaScript(
                 webView,
-                buildDocumentStartJs(isInitiallyOffline),
+                buildDocumentStartJs(isInitiallyOffline, sheetCss),
                 setOf("https://longstoryshort.app")
             )
         }
@@ -102,38 +105,13 @@ class ApiBridgeController(
     companion object {
         private const val BRIDGE_OBJECT_NAME = "lssBridge"
 
-        private fun buildDocumentStartJs(isInitiallyOffline: Boolean): String = """
+        private fun buildDocumentStartJs(isInitiallyOffline: Boolean, sheetCss: String): String = """
             (function() {
               if (window.__lssOfflineBridgeInstalled) return;
               window.__lssOfflineBridgeInstalled = true;
 
               const OFFLINE_STYLE_ID = 'lss-offline-chrome-style';
-              // Android WebView rounds the 5pt labels up to its minimum font size.
-              // A second line in each fixed-height ability pushes skills over proficiencies.
-              const SHEET_CSS = `
-                .sheet_2024 .sheet-ability__modifier-score-label { white-space: nowrap; letter-spacing: normal; line-height: 1.15; }
-                @media screen {
-                  /* The classic sheet always renders 38 rows inside a fixed-height panel. */
-                  .sheet_2024 .sheet-spells { display: flex; flex-direction: column; }
-                  .sheet_2024 .sheet-spells__container { flex: 1; overflow-y: auto; }
-                  .sheet_2024 .sheet-spells .sheet-table { height: calc(100% - 2.5pt); }
-                  .sheet_2024 .sheet-spells .sheet-table .sheet-table__row:not(.head) .sheet-table__cell {
-                    padding-block: 1.6pt;
-                  }
-                  .sheet_2024 .sheet-spells .sheet-table .sheet-table__cell.name {
-                    min-width: 100pt;
-                    max-width: 127pt;
-                  }
-                  .sheet_2024 .sheet-spells__container:not(.sheet-spells__container_wide-notes) .sheet-table__cell.notes {
-                    min-width: 32pt;
-                  }
-                  .sheet_2024 .sheet-spells .sheet-table .sheet-table__cell:is(.name, .time, .range) > div {
-                    white-space: normal;
-                    line-height: 1.1;
-                    overflow-wrap: anywhere;
-                  }
-                }
-              `;
+              const SHEET_CSS = ${kotlinx.serialization.json.JsonPrimitive(sheetCss)};
               const OFFLINE_CSS = 'header.nav-wrap, footer.footer { display: none !important; }';
               let desiredOfflineChrome = $isInitiallyOffline;
 

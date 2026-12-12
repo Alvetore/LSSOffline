@@ -362,7 +362,11 @@ impl SyncEngine {
             self.storage.delete_synced_not_in(&server_ids);
         }
 
-        self.prefetch_spells_and_avatars(&jwt, &user_json);
+        if let Err(e) = self.prefetch_spells_and_avatars(&jwt, &user_json) {
+            let msg = format_sync_error(&e);
+            self.storage.set_last_sync_error(Some(&msg));
+            return SyncResult::Error(msg);
+        }
 
         if include_snapshot {
             if let Err(err) = self.snapshot.ensure_latest_snapshot(false) {
@@ -690,11 +694,12 @@ impl SyncEngine {
         Ok(())
     }
 
-    fn prefetch_spells_and_avatars(&self, jwt: &str, user_json: &str) {
+    fn prefetch_spells_and_avatars(&self, jwt: &str, user_json: &str) -> Result<(), ApiClientError> {
         let mut spell_entities = Vec::new();
         let all_classes = "artificer,bard,cleric,druid,paladin,ranger,sorcerer,warlock,wizard";
 
         for edition in ["2014", "2024"] {
+            self.require_online()?;
             let avail_path =
                 format!("/spells/available/?classes={all_classes}&characterId=&edition={edition}");
             if let Ok(raw) = self.api.get_api(&avail_path, Some(jwt)) {
@@ -703,6 +708,7 @@ impl SyncEngine {
                 collect_spells_from_nested_array(&raw, edition, &mut spell_entities);
             }
         }
+        self.require_online()?;
         if let Ok(raw) = self.api.get_api("/spells/custom/", Some(jwt)) {
             self.storage.upsert_kv("/spells/custom/", &raw);
             collect_spells_from_flat_array(&raw, "custom", &mut spell_entities);
@@ -712,6 +718,7 @@ impl SyncEngine {
             "/spells/classes/?characterId=&edition=2014",
             "/spells/classes/?characterId=&edition=2024",
         ] {
+            self.require_online()?;
             let _ = self.fetch_and_cache_kv(cls_path, jwt, false);
         }
 
@@ -746,31 +753,83 @@ impl SyncEngine {
             }
         }
 
-        for (edition, ids) in ids_by_ed {
-            let vec_ids: Vec<String> = ids.into_iter().collect();
-            for batch in vec_ids.chunks(60) {
-                let joined = batch.join(",");
-                let path = format!(
-                    "/spells/list/?ids={joined}&full=true&description=true&edition={edition}"
-                );
-                if let Ok(raw) = self.api.get_api(&path, Some(jwt)) {
-                    collect_spells_from_nested_array(&raw, &edition, &mut spell_entities);
-                }
-            }
-        }
+        // Slug lookups can add IDs that aren't in the standard catalog.
         for (edition, slugs) in slugs_by_ed {
-            let vec_slugs: Vec<String> = slugs.into_iter().collect();
-            for batch in vec_slugs.chunks(60) {
+            let slugs: Vec<_> = slugs.into_iter().map(|slug| {
+                url::form_urlencoded::byte_serialize(slug.as_bytes()).collect::<String>()
+            }).collect();
+            for batch in slugs.chunks(60) {
+                self.require_online()?;
                 let joined = batch.join(",");
                 let path = format!("/spells/by-slug/?slugs={joined}&edition={edition}");
-                if let Ok(raw) = self.api.get_api(&path, Some(jwt)) {
+                if let Ok(raw) = self.api.get_api_fast(&path, Some(jwt)) {
+                    let start = spell_entities.len();
                     collect_spells_from_flat_array(&raw, &edition, &mut spell_entities);
+                    ids_by_ed.entry(edition.clone()).or_default().extend(
+                        spell_entities[start..].iter().map(|s| s.spell_id.clone()),
+                    );
                 }
             }
         }
 
-        let _ = self.storage.upsert_spells(&spell_entities);
+        // Load both projections so newly prepared spells work without a network.
+        let mut catalog = ids_by_ed.clone();
+        for row in &spell_entities {
+            if row.edition != "custom" {
+                catalog.entry(row.edition.clone()).or_default().insert(row.spell_id.clone());
+            }
+        }
+        for (edition, ids) in catalog {
+            let ids: Vec<_> = ids.into_iter().filter(|id| valid_id(id)).collect();
+            for batch in ids.chunks(60) {
+                let joined = batch.join(",");
+                for projection in ["", "&full=true&description=true"] {
+                    self.require_online()?;
+                    let path = format!("/spells/list/?ids={joined}&edition={edition}{projection}");
+                    if let Ok(raw) = self.api.get_api_fast(&path, Some(jwt)) {
+                        collect_spells_from_nested_array(&raw, &edition, &mut spell_entities);
+                    }
+                }
+            }
+        }
+        self.storage.upsert_spells(&spell_entities)?;
+
+        // The list can omit casting stats. Query the actual card only for sheet spells.
+        let mut pending = Vec::new();
+        for (edition, ids) in ids_by_ed {
+            for id in ids.into_iter().filter(|id| valid_id(id)) {
+                let cached = self.storage.get_spell(&edition, &id)
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                let srd = cached.as_ref().and_then(|v| v.pointer("/system/source/book"))
+                    .and_then(Value::as_str) == Some("SRD");
+                pending.push((edition.clone(), id, srd));
+            }
+        }
+        let queue = Mutex::new(pending);
+        let details = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| loop {
+                    let Some((edition, id, srd)) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    if self.require_online().is_err() {
+                        break;
+                    }
+                    let flag = if srd { "srd=true&" } else { "" };
+                    let path = format!("/spells/{id}?{flag}edition={edition}");
+                    if let Ok(raw) = self.api.get_api_fast(&path, Some(jwt)) {
+                        if let Some(row) = CachedSpellRecord::detail(&raw, &id, &edition) {
+                            details.lock().unwrap().push(row);
+                        }
+                    }
+                });
+            }
+        });
+        self.storage.upsert_spells(&details.into_inner().unwrap())?;
+        self.require_online()?;
         self.snapshot.ensure_avatars_cached(&avatar_urls);
+        Ok(())
     }
 
     fn fetch_and_cache_kv(
@@ -803,7 +862,7 @@ fn collect_spells_from_flat_array(raw_json: &str, edition: &str, out: &mut Vec<C
         return;
     };
     for elem in arr {
-        if let Some(rec) = to_spell_record(&elem, edition) {
+        if let Some(rec) = CachedSpellRecord::from_value(&elem, edition) {
             out.push(rec);
         }
     }
@@ -820,33 +879,12 @@ fn collect_spells_from_nested_array(
     for bucket in outer {
         if let Value::Array(inner) = bucket {
             for elem in inner {
-                if let Some(rec) = to_spell_record(&elem, edition) {
+                if let Some(rec) = CachedSpellRecord::from_value(&elem, edition) {
                     out.push(rec);
                 }
             }
         }
     }
-}
-
-fn to_spell_record(val: &Value, edition: &str) -> Option<CachedSpellRecord> {
-    let obj = val.as_object()?;
-    let id = obj
-        .get("_id")
-        .or_else(|| obj.get("id"))
-        .and_then(|v| v.as_str())?
-        .to_string();
-    let slug = obj
-        .get("slug")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let raw_json = serde_json::to_string(val).ok()?;
-    Some(CachedSpellRecord {
-        spell_id: id,
-        slug,
-        edition: edition.to_string(),
-        raw_json,
-    })
 }
 
 fn format_sync_error(err: &ApiClientError) -> String {

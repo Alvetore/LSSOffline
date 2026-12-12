@@ -452,31 +452,53 @@ impl Storage {
         let mut guard = self.conn.lock().unwrap();
         let tx = guard.transaction().map_err(|e| format!("tx: {e}"))?;
         {
+            let mut previous = tx
+                .prepare("SELECT raw_json FROM spells WHERE cache_key = ?1")
+                .map_err(|e| format!("prepare previous spell: {e}"))?;
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO spells (cache_key, spell_id, slug, edition, raw_json)
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(cache_key) DO UPDATE SET
                         spell_id = excluded.spell_id,
-                        slug = excluded.slug,
+                        slug = coalesce(nullif(excluded.slug, ''), spells.slug),
                         edition = excluded.edition,
                         raw_json = excluded.raw_json",
                 )
                 .map_err(|e| format!("prepare spell: {e}"))?;
             for item in items {
                 let cache_key = format!("{}:{}", item.edition, item.spell_id);
+                let old: Option<String> = previous
+                    .query_row([&cache_key], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| format!("read spell: {e}"))?;
+                let merged = old.as_deref().map(|old| item.merge_into(old));
+                let raw = merged.as_deref().unwrap_or(&item.raw_json);
+                if old.as_deref() == Some(raw) {
+                    continue;
+                }
                 stmt.execute(params![
                     cache_key,
                     item.spell_id,
                     item.slug,
                     item.edition,
-                    item.raw_json
+                    raw
                 ])
                 .map_err(|e| format!("insert spell: {e}"))?;
             }
         }
         tx.commit().map_err(|e| format!("commit spells: {e}"))?;
         Ok(())
+    }
+
+    pub fn get_spell(&self, edition: &str, id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT raw_json FROM spells WHERE cache_key IN (?1, ?2)
+             ORDER BY cache_key = ?1 DESC LIMIT 1",
+            params![format!("{edition}:{id}"), format!("custom:{id}")],
+            |r| r.get(0),
+        ).ok()
     }
 
     pub fn get_all_spells(&self) -> Vec<CachedSpellRecord> {

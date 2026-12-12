@@ -554,10 +554,21 @@ impl LocalApiRouter {
         active_jwt: Option<&str>,
         is_online: bool,
     ) -> BridgeHttpResponse {
+        let params = spell_resolver::parse_query_params(query);
+        let edition = params.get("edition").map(String::as_str)
+            .filter(|e| matches!(*e, "2014" | "2024"))
+            .unwrap_or("2024");
+        let detail_id = spell_detail_re().captures(path)
+            .and_then(|caps| caps.get(1)).map(|m| m.as_str())
+            .filter(|id| !matches!(*id, "list" | "by-slug" | "available" | "custom" | "classes"));
         if is_online {
             if let Some(jwt) = active_jwt.filter(|s| !s.trim().is_empty()) {
                 if let Ok(live) = self.api.get_api(path_with_query, Some(jwt)) {
-                    if path == "/spells/custom/" || path == "/spells/classes/" {
+                    if let Some(id) = detail_id {
+                        if let Some(row) = spell_resolver::CachedSpellRecord::detail(&live, id, edition) {
+                            let _ = self.storage.upsert_spells(&[row]);
+                        }
+                    } else if path == "/spells/custom/" || path == "/spells/classes/" {
                         self.storage.upsert_kv(path_with_query, &live);
                     }
                     return BridgeHttpResponse::ok(live);
@@ -565,12 +576,10 @@ impl LocalApiRouter {
             }
         }
 
-        let params = spell_resolver::parse_query_params(query);
-        let edition = params
-            .get("edition")
-            .map(String::as_str)
-            .filter(|e| *e == "2014" || *e == "2024")
-            .unwrap_or("2024");
+        if let Some(id) = detail_id {
+            return BridgeHttpResponse::ok(self.storage.get_spell(edition, id)
+                .unwrap_or_else(|| "[]".into()));
+        }
         let spells = self.storage.get_all_spells();
 
         if path == "/spells/list/" || path == "/spells/list" {
@@ -607,14 +616,6 @@ impl LocalApiRouter {
                 .or_else(|| self.storage.get_kv("/spells/classes/"))
                 .unwrap_or_else(|| "[]".to_string());
             BridgeHttpResponse::ok(cached)
-        } else if let Some(caps) = spell_detail_re().captures(path) {
-            let id = &caps[1];
-            if !matches!(id, "list" | "by-slug" | "available" | "custom" | "classes") {
-                if let Some(found) = spell_resolver::find_spell_by_id(id, edition, &spells) {
-                    return BridgeHttpResponse::ok(found.to_string());
-                }
-            }
-            BridgeHttpResponse::ok("[]".to_string())
         } else {
             BridgeHttpResponse::ok("[]".to_string())
         }
